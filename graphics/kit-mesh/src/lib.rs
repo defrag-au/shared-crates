@@ -1,0 +1,293 @@
+//! A minimal mesh with a material label per face.
+//!
+//! The four emitters are the whole kernel: extrude a plan, revolve a profile,
+//! sweep a tube, place a quad. A part render and a compound render stand on the
+//! same crate so the building designed in isolation and the one that ships are
+//! emitted by the same code.
+
+use std::f32::consts::TAU;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub type Label = &'static str;
+
+/// Where a part sits: a plan-view origin, a height, and a yaw.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub origin: [f32; 2],
+    pub z: f32,
+    pub yaw: f32,
+}
+
+impl Frame {
+    pub fn new(origin: [f32; 2], z: f32, yaw_deg: f32) -> Self {
+        Self {
+            origin,
+            z,
+            yaw: yaw_deg.to_radians(),
+        }
+    }
+
+    pub fn place(&self, local: [f32; 3]) -> [f32; 3] {
+        let (sin, cos) = self.yaw.sin_cos();
+        [
+            self.origin[0] + local[0] * cos - local[1] * sin,
+            self.origin[1] + local[0] * sin + local[1] * cos,
+            self.z + local[2],
+        ]
+    }
+
+    /// A child frame at a plan offset in this frame's local space, same yaw.
+    pub fn at(&self, offset: [f32; 2]) -> Self {
+        let p = self.place([offset[0], offset[1], 0.0]);
+        Self {
+            origin: [p[0], p[1]],
+            z: self.z,
+            yaw: self.yaw,
+        }
+    }
+
+    /// A frame at `from` whose local +x runs toward `to`, and the run's length.
+    pub fn along(from: [f32; 2], to: [f32; 2], z: f32) -> (Self, f32) {
+        let dx = to[0] - from[0];
+        let dy = to[1] - from[1];
+        (
+            Self {
+                origin: from,
+                z,
+                yaw: dy.atan2(dx),
+            },
+            (dx * dx + dy * dy).sqrt(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub labels: Vec<Label>,
+}
+
+impl Mesh {
+    pub fn vert(&mut self, position: [f32; 3]) -> u32 {
+        let index = self.positions.len() as u32;
+        self.positions.push(position);
+        index
+    }
+
+    pub fn tri(&mut self, a: u32, b: u32, c: u32, label: Label) {
+        self.triangles.push([a, b, c]);
+        self.labels.push(label);
+    }
+
+    pub fn quad(&mut self, a: u32, b: u32, c: u32, d: u32, label: Label) {
+        self.tri(a, b, c, label);
+        self.tri(a, c, d, label);
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+}
+
+/// A centred rectangle, counter-clockwise.
+pub fn rect(width: f32, depth: f32) -> Vec<[f32; 2]> {
+    let (hw, hd) = (width * 0.5, depth * 0.5);
+    vec![[hw, -hd], [hw, hd], [-hw, hd], [-hw, -hd]]
+}
+
+/// Extrude a closed plan from `z0` to a top that varies with plan position.
+///
+/// The varying top is what makes this a roof rather than a box: pass a closure
+/// that slopes, and a shed's single pitch is one call.
+pub fn prism(
+    mesh: &mut Mesh,
+    plan: &[[f32; 2]],
+    frame: Frame,
+    z0: f32,
+    top: impl Fn([f32; 2]) -> f32,
+    label: Label,
+) {
+    let n = plan.len();
+    if n < 3 {
+        return;
+    }
+    let low = mesh.positions.len() as u32;
+    for p in plan {
+        mesh.vert(frame.place([p[0], p[1], z0]));
+    }
+    let high = mesh.positions.len() as u32;
+    for p in plan {
+        mesh.vert(frame.place([p[0], p[1], top(*p)]));
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let (li, lj) = (low + i as u32, low + j as u32);
+        let (hi, hj) = (high + i as u32, high + j as u32);
+        mesh.quad(li, lj, hj, hi, label);
+    }
+    for i in 1..(n - 1) {
+        mesh.tri(high, high + i as u32, high + i as u32 + 1, label);
+        mesh.tri(low, low + i as u32 + 1, low + i as u32, label);
+    }
+}
+
+/// Revolve a profile of `[radius, z]` around the frame's vertical.
+pub fn lathe(mesh: &mut Mesh, profile: &[[f32; 2]], segments: usize, frame: Frame, label: Label) {
+    if profile.len() < 2 || segments < 3 {
+        return;
+    }
+    for pair in profile.windows(2) {
+        let (ra, za) = (pair[0][0], pair[0][1]);
+        let (rb, zb) = (pair[1][0], pair[1][1]);
+        if ra < 1e-6 && rb < 1e-6 {
+            continue;
+        }
+        let step = TAU / segments as f32;
+        let ring = |mesh: &mut Mesh, radius: f32, z: f32| -> u32 {
+            let first = mesh.positions.len() as u32;
+            for i in 0..segments {
+                let t = step * i as f32;
+                mesh.vert(frame.place([radius * t.cos(), radius * t.sin(), z]));
+            }
+            first
+        };
+        if ra < 1e-6 {
+            let axis = mesh.vert(frame.place([0.0, 0.0, za]));
+            let upper = ring(mesh, rb, zb);
+            for i in 0..segments {
+                let j = (i + 1) % segments;
+                mesh.tri(axis, upper + j as u32, upper + i as u32, label);
+            }
+        } else if rb < 1e-6 {
+            let lower = ring(mesh, ra, za);
+            let axis = mesh.vert(frame.place([0.0, 0.0, zb]));
+            for i in 0..segments {
+                let j = (i + 1) % segments;
+                mesh.tri(lower + i as u32, lower + j as u32, axis, label);
+            }
+        } else {
+            let lower = ring(mesh, ra, za);
+            let upper = ring(mesh, rb, zb);
+            for i in 0..segments {
+                let j = (i + 1) % segments;
+                let (li, lj) = (lower + i as u32, lower + j as u32);
+                let (ui, uj) = (upper + i as u32, upper + j as u32);
+                mesh.quad(li, lj, uj, ui, label);
+            }
+        }
+    }
+}
+
+/// A capped cylinder between two points — legs, rails, exhausts.
+pub fn tube(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], radius: f32, segments: usize, label: Label) {
+    let axis = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if length < 1e-6 || radius <= 0.0 || segments < 3 {
+        return;
+    }
+    let w = [axis[0] / length, axis[1] / length, axis[2] / length];
+    let helper = if w[2].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = normalise(cross(w, helper));
+    let v = cross(w, u);
+    let step = TAU / segments as f32;
+    let ring = |mesh: &mut Mesh, at: [f32; 3]| -> u32 {
+        let first = mesh.positions.len() as u32;
+        for i in 0..segments {
+            let t = step * i as f32;
+            let (s, c) = t.sin_cos();
+            mesh.vert([
+                at[0] + radius * (c * u[0] + s * v[0]),
+                at[1] + radius * (c * u[1] + s * v[1]),
+                at[2] + radius * (c * u[2] + s * v[2]),
+            ]);
+        }
+        first
+    };
+    let start = ring(mesh, a);
+    let end = ring(mesh, b);
+    for i in 0..segments {
+        let j = (i + 1) % segments;
+        let (si, sj) = (start + i as u32, start + j as u32);
+        let (ei, ej) = (end + i as u32, end + j as u32);
+        mesh.quad(si, sj, ej, ei, label);
+    }
+    let start_axis = mesh.vert(a);
+    let end_axis = mesh.vert(b);
+    for i in 0..segments {
+        let j = (i + 1) % segments;
+        let (si, sj) = (start + i as u32, start + j as u32);
+        let (ei, ej) = (end + i as u32, end + j as u32);
+        mesh.tri(start_axis, sj, si, label);
+        mesh.tri(end_axis, ei, ej, label);
+    }
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalise(a: [f32; 3]) -> [f32; 3] {
+    let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
+    [a[0] / len, a[1] / len, a[2] / len]
+}
+
+/// Write `{stem}.obj` and `{stem}.mtl`, one `usemtl` group per label.
+///
+/// Every label a face uses must appear in `colours`; a missing one is an error
+/// rather than a silently untextured face.
+pub fn write_obj(
+    mesh: &Mesh,
+    dir: &Path,
+    stem: &str,
+    colours: &[(&str, [f32; 3])],
+) -> io::Result<PathBuf> {
+    let mut order: Vec<Label> = Vec::new();
+    for label in &mesh.labels {
+        if !order.contains(label) {
+            order.push(label);
+        }
+    }
+    for label in &order {
+        if !colours.iter().any(|(name, _)| name == label) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("no colour for material `{label}`"),
+            ));
+        }
+    }
+
+    let mtl_name = format!("{stem}.mtl");
+    let obj_path = dir.join(format!("{stem}.obj"));
+    let mut mtl = String::from("# compound-gen materials\n");
+    for (name, [r, g, b]) in colours {
+        mtl.push_str(&format!("\nnewmtl {name}\nKd {r:.4} {g:.4} {b:.4}\n"));
+    }
+    let mut obj = String::from("# compound-gen scene\n");
+    obj.push_str(&format!("mtllib {mtl_name}\n"));
+    for p in &mesh.positions {
+        obj.push_str(&format!("v {:.4} {:.4} {:.4}\n", p[0], p[1], p[2]));
+    }
+    for label in &order {
+        obj.push_str(&format!("usemtl {label}\n"));
+        for (tri, face) in mesh.triangles.iter().zip(&mesh.labels) {
+            if face != label {
+                continue;
+            }
+            obj.push_str(&format!("f {} {} {}\n", tri[0] + 1, tri[1] + 1, tri[2] + 1));
+        }
+    }
+    fs::write(dir.join(&mtl_name), mtl)?;
+    fs::write(&obj_path, obj)?;
+    Ok(obj_path)
+}

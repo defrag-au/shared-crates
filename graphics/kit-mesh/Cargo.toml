@@ -1,0 +1,9 @@
+[package]
+name = "kit-mesh"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "A minimal labelled mesh, four geometric emitters, and an OBJ writer. Pure — no renderer, no I/O beyond writing the OBJ and MTL it is asked to. Moved from compositor, where the Kuzumori compound crates and lab-gen build on it."
+
+[dependencies]
