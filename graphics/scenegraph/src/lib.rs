@@ -6,6 +6,7 @@
 //! submit as a [`SubmitCensus`], so the two can be held to the same frame.
 //! `gltf` adds the glTF importer (models, rigs, clips).
 
+pub mod ao;
 mod census;
 mod draw;
 mod dump;
@@ -18,6 +19,8 @@ mod material;
 mod math;
 mod mesh;
 mod node;
+pub mod perf;
+pub mod overlap;
 pub mod problems;
 pub mod rig;
 mod scene;
@@ -25,8 +28,8 @@ pub mod sketch;
 mod stack;
 
 pub use draw::{
-    CameraParams, DrawList, FlattenCost, Hit, HitFace, LightParams, WorldGlyph, WorldLabel,
-    WorldLamp, WorldMesh, WorldQuad, ALPHA_CUTOFF,
+    spot_cosines, CameraParams, DrawList, FlattenCost, Hit, HitFace, Layer, LightParams, Stopwatch,
+    WorldGlyph, WorldLabel, WorldLamp, WorldMesh, WorldQuad, ALPHA_CUTOFF, DYNAMIC, FAR, NEAR,
 };
 pub use dump::VERSION;
 pub use error::Error;
@@ -34,13 +37,15 @@ pub use font::{Fonts, Layout, LayoutGlyph};
 pub use geom::{Geometry, MeshBlob, ModelPart};
 pub use images::{Images, RgbaImage};
 pub use kind::{
-    Front, Kind, KindOf, Lamp, LampOf, Pose, Prim, DEFAULT_FOV, DEFAULT_RANGE, DEFAULT_SLAB_DEPTH,
-    DEFAULT_SLAB_RADIUS, MAX_DIR_LIGHTS, MAX_POINT_LIGHTS,
+    Front, Kind, KindOf, Lamp, LampOf, Pose, Prim, Projection, DEFAULT_CONE, DEFAULT_FOV,
+    DEFAULT_RANGE, DEFAULT_SLAB_DEPTH, DEFAULT_SLAB_RADIUS, MAX_DIR_LIGHTS, MAX_POINT_LIGHTS,
+    MAX_SPOT_LIGHTS, SPOT_BLEND,
 };
-pub use material::{Materials, Shade, Surface, SurfaceBind, VERSION as MAT_VERSION};
+pub use material::{Finish, Materials, Shade, Surface, SurfaceBind, VERSION as MAT_VERSION};
 pub use math::{mat4_inverse, transform_point, unproject, Mat4, Vec3};
 pub use mesh::{LocalVert, Tessellation};
 pub use node::{Node, Transform};
+pub use perf::Perf;
 pub use problems::Problem;
 pub use scene::Scene;
 pub use stack::{dump_id, Stack, StackLayer};
@@ -97,6 +102,56 @@ mod tests {
         assert!(dump.contains("panel Quad 2.2x3.1 m=front p=hand t=0.2,0,0 tag=hand"));
         assert!(!dump.contains("fov="), "default fov omitted: {dump}");
         assert!(!dump.contains("s=1,1,1"));
+    }
+
+    #[test]
+    fn ortho_dump_roundtrips_and_rejects_two_projections() {
+        let src = "sg1\ncam Camera eye=0,1,4 at=0,0,0 up=0,0,1 span=2\n";
+        let s = Scene::from_dump(src).unwrap();
+        assert_eq!(s.dump(), src);
+        match Scene::from_dump("sg1\ncam Camera eye=0,1,4 at=0,0,0 fov=1 span=2\n") {
+            Err(Error::Parse(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ortho_camera_projects_its_span_and_picks_its_pixel() {
+        let mut s = Scene::new();
+        s.insert(Node::camera("cam", Vec3::new(0.0, -5.0, 0.0), Vec3::ZERO))
+            .unwrap();
+        if let Kind::Camera { projection, up, .. } = &mut s.get_mut("cam").unwrap().kind {
+            *projection = Projection::Ortho { span: 2.0 };
+            *up = Vec3::new(0.0, 0.0, 1.0);
+        }
+        s.insert(
+            Node::quad("plane", 20.0, 20.0)
+                .at(Vec3::ZERO)
+                .rot(Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0)),
+        )
+        .unwrap();
+        let list = s.draw_list().unwrap();
+
+        // One span above the focus is the top edge at aspect 1.
+        let (x, y) = list.project_ndc(Vec3::new(0.0, 0.0, 2.0), 1.0).unwrap();
+        assert!(x.abs() < 1e-5 && (y - 1.0).abs() < 1e-5, "{x},{y}");
+        // The width follows the aspect: at 2, two metres left is a quarter across.
+        let (x, _) = list.project_ndc(Vec3::new(-2.0, 0.0, 0.0), 2.0).unwrap();
+        assert!((x + 0.5).abs() < 1e-5, "{x}");
+
+        // A ray through a pixel lands where that pixel projects.
+        let hit = list.hit_ndc(-0.5, 0.5, 1.0).expect("the plane");
+        let expected = Vec3::new(-1.0, 0.0, 1.0);
+        assert!(hit.point.is_near(expected, 1e-4), "{:?}", hit.point);
+
+        // Moving the eye back changes nothing: that is what orthographic means.
+        let mut far = s;
+        if let Kind::Camera { eye, .. } = &mut far.get_mut("cam").unwrap().kind {
+            *eye = Vec3::new(0.0, -40.0, 0.0);
+        }
+        let far_list = far.draw_list().unwrap();
+        let far_hit = far_list.hit_ndc(-0.5, 0.5, 1.0).expect("the plane");
+        assert!(far_hit.point.is_near(expected, 1e-4), "{:?}", far_hit.point);
     }
 
     #[test]
@@ -530,6 +585,83 @@ mod tests {
         );
     }
 
+    /// A spot round-trips through the dump with its direction, range and
+    /// cone, flattens to a world spot, and refuses a cone on another lamp.
+    #[test]
+    fn geometry_fingerprint_ignores_the_camera_and_sees_the_prims() {
+        let scene = |range: f32| {
+            let mut s = Scene::new();
+            s.insert(Node::point("lamp").range(range)).unwrap();
+            s.insert(Node::mesh("q", Prim::Plane)).unwrap();
+            s.insert(Node::camera("Camera", Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO))
+                .unwrap();
+            s
+        };
+        let mut list = scene(9.0).draw_list().unwrap();
+        let first = list.geometry;
+        assert_eq!(
+            first,
+            scene(9.0).draw_list().unwrap().geometry,
+            "deterministic"
+        );
+
+        list.set_camera(CameraParams::look(
+            "Camera",
+            Vec3::new(3.0, 1.0, 2.0),
+            Vec3::ZERO,
+        ));
+        list.refingerprint();
+        assert_eq!(list.geometry, first, "a camera move keeps the geometry");
+
+        list.meshes[0].verts[0].0.x += 0.01;
+        list.refingerprint();
+        assert_ne!(list.geometry, first, "a moved vertex is new geometry");
+
+        assert_ne!(
+            scene(5.0).draw_list().unwrap().geometry,
+            first,
+            "lights count"
+        );
+    }
+
+    #[test]
+    fn spot_dumps_round_trips_and_flattens() {
+        let src = "sg1\nlamp Light Spot t=0,4,0 dir=0,-1,0 range=9 cone=0.7 i=2\n\
+                   cam Camera eye=0,0,4 at=0,0,0\n";
+        let scene = Scene::from_dump(src).unwrap();
+        let again = Scene::from_dump(&scene.dump()).unwrap();
+        assert_eq!(scene.dump(), again.dump());
+        let list = scene.draw_list().unwrap();
+        let WorldLamp::Spot {
+            pos,
+            dir,
+            range,
+            cone,
+        } = list.lights[0].lamp
+        else {
+            panic!("not a spot: {:?}", list.lights[0].lamp)
+        };
+        assert!((pos.y - 4.0).abs() < 1e-5 && (dir.y + 1.0).abs() < 1e-5);
+        assert!((range - 9.0).abs() < 1e-5 && (cone - 0.7).abs() < 1e-5);
+        assert!(list.dump().contains("Spot"));
+        let bad = "sg1\nlamp Light Point cone=0.7\ncam Camera eye=0,0,4 at=0,0,0\n";
+        assert!(Scene::from_dump(bad).is_err(), "a cone only on a spot");
+    }
+
+    /// Full light inside the cone's core, none outside its edge, and in
+    /// between across the soft edge.
+    #[test]
+    fn a_spot_lights_its_cone_and_not_outside_it() {
+        let down = Vec3::new(0.0, -1.0, 0.0);
+        let cone = 0.8;
+        assert!((WorldLamp::spot_factor(down, cone, down) - 1.0).abs() < 1e-5);
+        let half = cone * 0.5;
+        let at = |angle: f32| Vec3::new(angle.sin(), -angle.cos(), 0.0);
+        assert_eq!(WorldLamp::spot_factor(down, cone, at(half * 1.1)), 0.0);
+        let edge = WorldLamp::spot_factor(down, cone, at(half * (1.0 - SPOT_BLEND * 0.5)));
+        assert!(edge > 0.0 && edge < 1.0, "{edge}");
+    }
+
     #[test]
     fn sphere_dumps_and_hits_front() {
         let mut s = Scene::new();
@@ -596,6 +728,60 @@ mod tests {
         let m = Materials::from_dump(src).unwrap();
         assert_eq!(m.dump(), src);
         assert_eq!(m.get("print-a").unwrap().shade, Shade::Unlit);
+    }
+
+    /// A finish round-trips through `mt1` and inline `sg1`, reaches the draw
+    /// list and its dump, moves the geometry fingerprint, and is omitted
+    /// where it is the default.
+    #[test]
+    fn a_finish_round_trips_and_reaches_the_draw_list() {
+        let src = "mt1\nbrass c=b88a40 rough=0.3 metal=1\npaint c=404850\nrubber rough=0.9\n";
+        let mats = Materials::from_dump(src).unwrap();
+        assert_eq!(mats.dump(), src);
+        assert_eq!(mats.get("brass").unwrap().finish, Finish::new(0.3, 1.0));
+        assert_eq!(mats.get("paint").unwrap().finish, Finish::DEFAULT);
+        assert_eq!(
+            mats.get("rubber").unwrap().finish,
+            Finish::new(0.9, Finish::DEFAULT.metallic)
+        );
+
+        let scene = "sg1\nvalve Mesh Box mat=brass\nknob Mesh Box rough=0.2 metal=0.5\n\
+                     plate Quad 1x1 metal=1\ncam Camera eye=0,1,4 at=0,0,0\n";
+        let s = Scene::from_dump(scene).unwrap();
+        assert_eq!(s.dump(), scene);
+        let d = s
+            .draw_list_with(&Geometry::new(), &mats, &mut Fonts::new())
+            .unwrap();
+        assert_eq!(d.meshes[0].finish, Finish::new(0.3, 1.0));
+        assert_eq!(d.meshes[1].finish, Finish::new(0.2, 0.5));
+        assert_eq!(
+            d.quads[0].finish,
+            Finish::new(Finish::DEFAULT.roughness, 1.0)
+        );
+        let dump = d.dump();
+        assert!(
+            dump.contains("mesh valve Box at=0,0,0 rough=0.3 metal=1\n"),
+            "{dump}"
+        );
+        assert!(dump.contains("quad plate 1x1 at=0,0,0 metal=1\n"), "{dump}");
+
+        let dull = Materials::from_dump("mt1\nbrass c=b88a40\n").unwrap();
+        let plain = s
+            .draw_list_with(&Geometry::new(), &dull, &mut Fonts::new())
+            .unwrap();
+        assert!(plain.dump().contains("mesh valve Box at=0,0,0\n"));
+        assert_ne!(plain.geometry, d.geometry);
+
+        // A finish beside `mat=` is a mix; out of range or on a Label, a
+        // load error.
+        for bad in [
+            "sg1\na Mesh Box mat=brass rough=0.2\n",
+            "sg1\na Mesh Box rough=1.5\n",
+            "sg1\nhi Label font=ibm size=0.2 metal=1 \"x\"\n",
+        ] {
+            assert!(Scene::from_dump(bad).is_err(), "{bad}");
+        }
+        assert!(Materials::from_dump("mt1\nbrass metal=-1\n").is_err());
     }
 
     #[test]

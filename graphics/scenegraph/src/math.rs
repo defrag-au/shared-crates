@@ -344,6 +344,26 @@ pub fn mat4_perspective(fov_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 
     ]
 }
 
+/// An orthographic projection whose *half-height* is `half_height`, with the
+/// width following the viewport. A point `half_height` above the camera's
+/// centre line lands on the top of the picture at any distance — which is the
+/// projection's whole point, and why a depth in metres maps linearly to clip
+/// space here and does not under [`mat4_perspective`].
+///
+/// The name matches what the value is: `span` in `view-camera`, `ortho_scale /
+/// 2` in Blender, `ymag` in glTF.
+pub fn mat4_ortho(half_height: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let hh = half_height.max(1e-6);
+    let hw = hh * aspect.max(1e-6);
+    let nf = 1.0 / (near - far);
+    [
+        [1.0 / hw, 0.0, 0.0, 0.0],
+        [0.0, 1.0 / hh, 0.0, 0.0],
+        [0.0, 0.0, 2.0 * nf, 0.0],
+        [0.0, 0.0, (far + near) * nf, 1.0],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,6 +409,26 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
         )
         .is_none());
+    }
+
+    #[test]
+    fn ortho_maps_its_box_to_the_clip_cube() {
+        let (span, aspect) = (2.0, 1.5);
+        let m = mat4_ortho(span, aspect, 0.1, 10.0);
+        let near_corner = transform_point(m, Vec3::new(span * aspect, span, -0.1));
+        assert!(
+            near_corner.is_near(Vec3::new(1.0, 1.0, -1.0), 1e-5),
+            "{near_corner:?}"
+        );
+        let far_corner = transform_point(m, Vec3::new(-span * aspect, -span, -10.0));
+        assert!(
+            far_corner.is_near(Vec3::new(-1.0, -1.0, 1.0), 1e-5),
+            "{far_corner:?}"
+        );
+        // Orthographic: depth is a linear function of distance, so halfway in
+        // z is halfway through clip space. Perspective cannot say that.
+        let mid = transform_point(m, Vec3::new(0.0, 0.0, -5.05));
+        assert!(mid.z.abs() < 0.01, "{mid:?}");
     }
 
     #[test]

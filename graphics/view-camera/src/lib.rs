@@ -10,6 +10,8 @@
 //!
 //! - [`ground`] — an orthographic camera over flat ground, z up: an
 //!   isometric diorama, a map, a board.
+//! - [`walk`] — a first-person camera on foot, z up: inside a room, around
+//!   what stands on its floor.
 //! - [`motion`] — what any camera shares: held keys that ease in and out
 //!   ([`motion::Drive`]), and the easing itself.
 //!
@@ -19,3 +21,4 @@
 
 pub mod ground;
 pub mod motion;
+pub mod walk;

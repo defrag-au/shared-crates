@@ -39,13 +39,55 @@ impl fmt::Display for Shade {
     }
 }
 
-/// Resolved surface. Default is white Lambert, no image.
+/// How a lit surface takes light, as two numbers — data, like the colour;
+/// what a backend makes of them is its look (invariant 8). The default is
+/// satin paint. A backend without a finish model ignores it.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Finish {
+    /// 0 is a mirror, 1 chalk: how wide and how faint a highlight is.
+    pub roughness: f32,
+    /// 0 is a dielectric (paint, rubber), 1 bare metal: a metal's highlight
+    /// and reflection take its own colour, and it has little diffuse.
+    pub metallic: f32,
+}
+
+impl Finish {
+    /// Satin paint: what a surface that names no finish gets.
+    pub const DEFAULT: Self = Self {
+        roughness: 0.6,
+        metallic: 0.0,
+    };
+
+    /// Both numbers held to 0..1 (a NaN becomes the default's).
+    pub fn new(roughness: f32, metallic: f32) -> Self {
+        let unit = |v: f32, or: f32| if v.is_nan() { or } else { v.clamp(0.0, 1.0) };
+        Self {
+            roughness: unit(roughness, Self::DEFAULT.roughness),
+            metallic: unit(metallic, Self::DEFAULT.metallic),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+}
+
+impl Default for Finish {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Resolved surface. Default is white Lambert, no image, satin.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Surface {
     pub shade: Shade,
     pub color: [u8; 4],
     pub image: Option<String>,
     pub image_back: Option<String>,
+    /// `rough=` / `metal=`; the default is omitted from a dump.
+    #[serde(default)]
+    pub finish: Finish,
 }
 
 impl Surface {
@@ -54,6 +96,7 @@ impl Surface {
         color: [255, 255, 255, 255],
         image: None,
         image_back: None,
+        finish: Finish::DEFAULT,
     };
 
     pub fn is_default(&self) -> bool {

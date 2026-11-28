@@ -242,6 +242,135 @@ fn normalise(a: [f32; 3]) -> [f32; 3] {
     [a[0] / len, a[1] / len, a[2] / len]
 }
 
+fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Sweep a capped circular tube along a path — pipework, cable runs, anything
+/// whose shape is a curve rather than two endpoints.
+///
+/// The path's samples are the resolution: hand it a curve's own points and the
+/// tube is as smooth as the curve, with no joint or ball where the direction
+/// changes. Rings are carried by rotation-minimising frames — each is the
+/// previous one turned by the smallest rotation that follows the tangent — so a
+/// bend never twists the section and offsets stay put along a long run.
+pub fn sweep(mesh: &mut Mesh, path: &[[f32; 3]], radius: f32, segments: usize, label: Label) {
+    let path = without_repeats(path);
+    if path.len() < 2 || radius <= 0.0 || segments < 3 {
+        return;
+    }
+
+    let tangents = tangents(&path);
+    let mut normal = perpendicular(tangents[0]);
+    let step = TAU / segments as f32;
+    let mut rings = Vec::with_capacity(path.len());
+    for (i, at) in path.iter().enumerate() {
+        if i > 0 {
+            normal = transport(normal, tangents[i - 1], tangents[i]);
+        }
+        let binormal = normalise(cross(tangents[i], normal));
+        let first = mesh.positions.len() as u32;
+        for j in 0..segments {
+            let angle = step * j as f32;
+            let (s, c) = angle.sin_cos();
+            mesh.vert([
+                at[0] + radius * (c * normal[0] + s * binormal[0]),
+                at[1] + radius * (c * normal[1] + s * binormal[1]),
+                at[2] + radius * (c * normal[2] + s * binormal[2]),
+            ]);
+        }
+        rings.push(first);
+    }
+
+    for pair in rings.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        for j in 0..segments {
+            let k = (j + 1) % segments;
+            mesh.quad(
+                a + j as u32,
+                a + k as u32,
+                b + k as u32,
+                b + j as u32,
+                label,
+            );
+        }
+    }
+
+    let start_axis = mesh.vert(path[0]);
+    let end_axis = mesh.vert(*path.last().expect("checked"));
+    let (first, last) = (rings[0], *rings.last().expect("checked"));
+    for j in 0..segments {
+        let k = (j + 1) % segments;
+        mesh.tri(start_axis, first + k as u32, first + j as u32, label);
+        mesh.tri(end_axis, last + j as u32, last + k as u32, label);
+    }
+}
+
+fn without_repeats(path: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let mut out: Vec<[f32; 3]> = Vec::with_capacity(path.len());
+    for point in path {
+        if out.last().is_none_or(|last| distance(*last, *point) > 1e-6) {
+            out.push(*point);
+        }
+    }
+    out
+}
+
+/// The path's direction at each point: the central difference inside, the
+/// forward and backward difference at the ends.
+fn tangents(path: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    (0..path.len())
+        .map(|i| {
+            let a = path[i.saturating_sub(1)];
+            let b = path[(i + 1).min(path.len() - 1)];
+            normalise([b[0] - a[0], b[1] - a[1], b[2] - a[2]])
+        })
+        .collect()
+}
+
+fn perpendicular(t: [f32; 3]) -> [f32; 3] {
+    let helper = if t[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    normalise(cross(t, helper))
+}
+
+/// Turn `normal` by the smallest rotation taking `from` to `to`, and put it
+/// back square to `to`. Called twice for a straight run, this is the identity.
+fn transport(normal: [f32; 3], from: [f32; 3], to: [f32; 3]) -> [f32; 3] {
+    let axis = cross(from, to);
+    let sin = (dot(axis, axis)).sqrt();
+    let cos = dot(from, to);
+    let turned = if sin < 1e-5 {
+        normal
+    } else {
+        rotate(normal, normalise(axis), sin.atan2(cos))
+    };
+    normalise([
+        turned[0] - to[0] * dot(turned, to),
+        turned[1] - to[1] * dot(turned, to),
+        turned[2] - to[2] * dot(turned, to),
+    ])
+}
+
+fn rotate(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    let kxv = cross(axis, v);
+    let kdv = dot(axis, v);
+    [
+        v[0] * cos + kxv[0] * sin + axis[0] * kdv * (1.0 - cos),
+        v[1] * cos + kxv[1] * sin + axis[1] * kdv * (1.0 - cos),
+        v[2] * cos + kxv[2] * sin + axis[2] * kdv * (1.0 - cos),
+    ]
+}
+
 /// Write `{stem}.obj` and `{stem}.mtl`, one `usemtl` group per label.
 ///
 /// Every label a face uses must appear in `colours`; a missing one is an error
@@ -290,4 +419,64 @@ pub fn write_obj(
     fs::write(dir.join(&mtl_name), mtl)?;
     fs::write(&obj_path, obj)?;
     Ok(obj_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PATH: [[f32; 3]; 4] = [
+        [0.0, 0.0, 3.0],
+        [0.0, 0.0, 2.0],
+        [0.4, 0.1, 1.1],
+        [0.9, 0.2, 0.5],
+    ];
+
+    #[test]
+    fn a_sweep_follows_its_path_at_its_radius() {
+        let mut mesh = Mesh::default();
+        sweep(&mut mesh, &PATH, 0.12, 8, "pipe");
+        for (i, point) in PATH.iter().enumerate() {
+            for j in 0..8 {
+                let v = mesh.positions[i * 8 + j];
+                let r = distance(v, *point);
+                assert!((r - 0.12).abs() < 1e-4, "ring {i} vertex {j} at {r}");
+            }
+        }
+        // Three runs of eight quads, and an eight-triangle cap at each end.
+        assert_eq!(mesh.triangle_count(), 3 * 8 * 2 + 2 * 8);
+    }
+
+    #[test]
+    fn every_ring_is_square_to_the_path() {
+        let mut mesh = Mesh::default();
+        sweep(&mut mesh, &PATH, 0.1, 8, "pipe");
+        let tangents = tangents(&PATH);
+        for (i, point) in PATH.iter().enumerate() {
+            for j in 0..8 {
+                let v = mesh.positions[i * 8 + j];
+                let radial = [v[0] - point[0], v[1] - point[1], v[2] - point[2]];
+                assert!(
+                    dot(radial, tangents[i]).abs() < 1e-4,
+                    "ring {i} vertex {j} is not square to the path"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_point_does_not_make_a_segment() {
+        let path = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut mesh = Mesh::default();
+        sweep(&mut mesh, &path, 0.1, 6, "pipe");
+        assert_eq!(mesh.triangle_count(), 6 * 2 + 2 * 6);
+    }
+
+    #[test]
+    fn a_degenerate_sweep_draws_nothing() {
+        let mut mesh = Mesh::default();
+        sweep(&mut mesh, &[[0.0, 0.0, 0.0]], 0.1, 8, "pipe");
+        sweep(&mut mesh, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], 0.0, 8, "pipe");
+        assert_eq!(mesh.positions.len(), 0);
+    }
 }
