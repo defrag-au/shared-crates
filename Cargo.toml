@@ -250,6 +250,10 @@ wallet-pallas = { path = "ui/wallet-pallas" }
 # game implements, and the wire format. No dependencies, so the same crate runs
 # in a Durable Object, a macroquad client and a native load test.
 arcade-room = { path = "gaming/arcade-room" }
+# Trait matching: what the mission engine (`gaming/microversus-missions`)
+# builds a collection's roles from. Both came from augminted-bots on
+# 2026-11-28.
+microversus-assets = { path = "gaming/microversus-assets" }
 tx_insights = { path = "tx-insights" }
 # The transaction grammar: primitives, derived readings, and the renderer-neutral
 # Cell projection that both the visual and text surfaces draw from. Pure serde +
