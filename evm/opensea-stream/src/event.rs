@@ -212,8 +212,11 @@ pub struct ItemCancelled {
     /// Whether the order was private.
     #[serde(default)]
     pub is_private: bool,
-    /// What was listed.
-    pub item: ItemRef,
+    /// What was listed, or `null` — observed on the live Robinhood stream (2026-11-29),
+    /// on cancellations of orders that name no single item, as an offer against a
+    /// collection does.
+    #[serde(default)]
+    pub item: Option<ItemRef>,
     /// `null` on a public listing.
     #[serde(default)]
     pub listing_type: Option<String>,

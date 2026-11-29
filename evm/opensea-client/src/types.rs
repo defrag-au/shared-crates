@@ -399,6 +399,94 @@ pub struct NftResponse {
 }
 
 // ============================================================================
+// GET /listings/collection/{slug}/best
+// ============================================================================
+
+/// `GET /listings/collection/{slug}/best` — fixture `best_listings_syndicaterh.json`.
+///
+/// The collection's cheapest live listings, cheapest first. Modelled narrowly: what a floor
+/// needs (the order, the token, the price, when it lapses), not the whole Seaport order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BestListings {
+    pub listings: Vec<Listing>,
+    /// The cursor for the next page; absent on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// One live listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub order_hash: String,
+    /// OpenSea's chain slug — `"robinhood"` in the capture.
+    pub chain: String,
+    /// The token listed. `Option` because the capture shows it on every listing but a
+    /// criteria listing would name none, and that must not fail a whole page.
+    #[serde(default)]
+    pub asset: Option<ListingAsset>,
+    pub price: ListingPrice,
+    /// `"ACTIVE"` in the capture.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The Seaport order, kept to the one field read here: when it lapses.
+    #[serde(default)]
+    pub protocol_data: Option<ListingProtocolData>,
+}
+
+impl Listing {
+    /// When the listing lapses, unix seconds — the order's `endTime`.
+    pub fn ends_at(&self) -> Option<u64> {
+        self.protocol_data
+            .as_ref()?
+            .parameters
+            .end_time
+            .as_deref()?
+            .parse()
+            .ok()
+    }
+}
+
+/// The token a listing offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingAsset {
+    /// The token id, as a decimal string.
+    pub identifier: String,
+    /// The contract, lower-case hex.
+    pub contract: String,
+}
+
+/// What a listing asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingPrice {
+    pub current: ListingAmount,
+}
+
+/// An amount in a currency's smallest unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingAmount {
+    /// `"ETH"` in the capture — the chain's native coin on Robinhood.
+    pub currency: String,
+    pub decimals: u8,
+    /// A decimal string on the wire: wei-scale.
+    #[serde(with = "wasm_safe_serde::u128_required")]
+    pub value: u128,
+}
+
+/// The part of the Seaport order a floor reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingProtocolData {
+    pub parameters: ListingParameters,
+}
+
+/// The order's parameters, narrowed to its end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingParameters {
+    /// Unix seconds, as a string.
+    #[serde(rename = "endTime", default)]
+    pub end_time: Option<String>,
+}
+
+// ============================================================================
 // Errors
 // ============================================================================
 

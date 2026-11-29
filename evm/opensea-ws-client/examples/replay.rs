@@ -89,7 +89,12 @@ fn summarise(event: &StreamEvent) -> String {
         ),
         StreamEvent::ItemCancelled(cancelled) => format!(
             "cancelled {} {} {}",
-            cancelled.item.nft_id, cancelled.base_price, cancelled.payment_token.symbol
+            cancelled
+                .item
+                .as_ref()
+                .map_or("-", |item| item.nft_id.as_str()),
+            cancelled.base_price,
+            cancelled.payment_token.symbol
         ),
         StreamEvent::OrderInvalidate(invalidated) => format!(
             "invalid   {} {}",

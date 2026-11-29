@@ -97,7 +97,9 @@
 //!
 //! What this crate does not carry is the socket. The transport is a separate,
 //! runtime-specific concern — a Worker's WebSocket and a native client are
-//! different bindings of the same frames.
+//! different bindings of the same frames. [`Session`] is what they share: one
+//! connection's joins, heartbeats and watchdog as a sans-IO state machine, so a
+//! binding only moves bytes and reads a clock.
 
 mod chain;
 mod endpoint;
@@ -105,6 +107,7 @@ mod event;
 mod event_type;
 mod filter;
 mod frame;
+pub mod session;
 mod strings;
 mod topic;
 mod watch;
@@ -122,5 +125,6 @@ pub use filter::EventFilter;
 pub use frame::{
     EmptyPayload, FRAME_LEN, Frame, FrameEvent, FrameHeader, Reply, ReplyResponse, ReplyStatus,
 };
+pub use session::{Due, HEARTBEAT_MS, Inbound, Session};
 pub use topic::{Topic, TopicParseError};
 pub use watch::{CollectionWatch, WatchSet, ownership_events};

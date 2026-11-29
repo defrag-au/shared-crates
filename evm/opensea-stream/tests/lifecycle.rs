@@ -82,6 +82,27 @@ fn an_invalidation_names_the_order_but_not_its_side() {
 }
 
 #[test]
+fn a_cancellation_that_names_no_item_still_decodes() {
+    // Observed on the live Robinhood stream (2026-11-29): `item_cancelled` frames on
+    // `tmo-initiates` with `"item": null`, every one of which a required item refused.
+    // Built from the real fixture with only that field changed.
+    let mut frame: serde_json::Value = serde_json::from_str(ITEM_CANCELLED).unwrap();
+    frame[4]["payload"]["item"] = serde_json::Value::Null;
+    let raw = frame.to_string();
+
+    let StreamEvent::ItemCancelled(cancelled) = StreamEvent::from_wire(&raw).unwrap().unwrap()
+    else {
+        panic!("expected a cancellation");
+    };
+    assert!(cancelled.item.is_none());
+    assert_eq!(cancelled.base_price, 1_470_000_000_000_000_000);
+    assert_eq!(
+        cancelled.order_hash,
+        "0x4aeaa2b25dfed843afefb267c2de26cca7a99dd9fdd1779a460f58e51f146cba"
+    );
+}
+
+#[test]
 fn both_lifecycle_types_are_recognised_by_their_own_names() {
     let cancelled = StreamEvent::from_wire(ITEM_CANCELLED).unwrap().unwrap();
     let invalidated = StreamEvent::from_wire(ORDER_INVALIDATE).unwrap().unwrap();

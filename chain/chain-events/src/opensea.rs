@@ -311,7 +311,9 @@ fn cancelled(
     recorded_at: u64,
 ) -> Result<Vec<ChainEvent>, TranslateError> {
     let chain = check_chain(collection, &order.chain)?;
-    let asset = asset_ref(collection, &order.item.nft_id)?;
+    // No item on the cancellation of an order that names none, as a collection offer
+    // does: a collection-scoped fact, still worth keeping for the order it ends.
+    let asset = optional_asset(collection, &order.item)?;
     let occurred_at = parse_timestamp("event_timestamp", &order.event_timestamp)?;
 
     // The message does not say whether it withdrew a listing or a bid, and a later
@@ -332,7 +334,7 @@ fn cancelled(
             occurred_at,
             EventSource::OpenseaStream,
         )
-        .asset(asset)
+        .maybe_asset(asset)
         .tx_maybe(tx(&order.transaction))
         .build(&discriminator, recorded_at),
     ])

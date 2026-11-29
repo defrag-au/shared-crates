@@ -476,7 +476,13 @@ mod tests {
     fn a_degenerate_sweep_draws_nothing() {
         let mut mesh = Mesh::default();
         sweep(&mut mesh, &[[0.0, 0.0, 0.0]], 0.1, 8, "pipe");
-        sweep(&mut mesh, &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], 0.0, 8, "pipe");
+        sweep(
+            &mut mesh,
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            0.0,
+            8,
+            "pipe",
+        );
         assert_eq!(mesh.positions.len(), 0);
     }
 }

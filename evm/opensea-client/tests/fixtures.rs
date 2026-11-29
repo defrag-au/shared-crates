@@ -11,8 +11,8 @@
 //! `tests/live.rs`, behind the `live` feature.
 
 use opensea_client::{
-    ChainInfo, ChainSlug, CollectionDetails, CollectionPage, CollectionStats, Contract, NftPage,
-    NftResponse, OpenseaClient,
+    BestListings, ChainInfo, ChainSlug, CollectionDetails, CollectionPage, CollectionStats,
+    Contract, NftPage, NftResponse, OpenseaClient,
 };
 
 const CHAINS: &str = include_str!("fixtures/chains.json");
@@ -24,6 +24,8 @@ const COLLECTION: &str = include_str!("fixtures/collection_heritage_hood.json");
 const COLLECTION_STATS: &str = include_str!("fixtures/collection_heritage_hood_stats.json");
 const CONTRACT: &str = include_str!("fixtures/contract_stonkbrokers.json");
 const NFTS_PAGE: &str = include_str!("fixtures/contract_stonkbrokers_nfts_page.json");
+/// Captured 2026-11-29, `?limit=3`.
+const BEST_LISTINGS: &str = include_str!("fixtures/best_listings_syndicaterh.json");
 
 /// `/collections?chain=…` returns the bare array inside a named envelope, and
 /// `chains()` is the only method that unwraps one; the rest are one-to-one with
@@ -305,6 +307,50 @@ fn null_image_fields_are_not_an_error() {
     .expect("explicit nulls should parse");
 
     assert_eq!(response.nft.image(), None);
+}
+
+#[test]
+fn best_listings_parse_cheapest_first_with_token_price_and_end() {
+    let page: BestListings =
+        serde_json::from_str(BEST_LISTINGS).expect("best_listings_syndicaterh.json should parse");
+
+    assert_eq!(page.listings.len(), 3);
+    assert!(page.next.is_some());
+    let cheapest = &page.listings[0];
+    assert_eq!(
+        cheapest.order_hash,
+        "0x2513cf17008cb85b9cf6d815c326983e7916208b9f9cdc761dcfe21c1f2c8494"
+    );
+    assert_eq!(cheapest.chain, "robinhood");
+    let asset = cheapest
+        .asset
+        .as_ref()
+        .expect("an item listing names its token");
+    assert_eq!(asset.identifier, "1947");
+    assert_eq!(asset.contract, "0x88a85ef2c2fc428c2d22446572edf8622d6e4a96");
+    assert_eq!(cheapest.price.current.currency, "ETH");
+    assert_eq!(cheapest.price.current.decimals, 18);
+    assert_eq!(cheapest.price.current.value, 53_900_000_000_000_000);
+    assert_eq!(cheapest.ends_at(), Some(1_803_720_658));
+    assert_eq!(cheapest.status.as_deref(), Some("ACTIVE"));
+
+    // Cheapest first, which is what lets a floor read the head of the page.
+    let prices: Vec<u128> = page
+        .listings
+        .iter()
+        .map(|listing| listing.price.current.value)
+        .collect();
+    assert!(
+        prices.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{prices:?}"
+    );
+}
+
+#[test]
+fn an_empty_book_is_an_empty_page() {
+    let page: BestListings = serde_json::from_str(r#"{"listings":[],"next":null}"#).unwrap();
+    assert!(page.listings.is_empty());
+    assert!(page.next.is_none());
 }
 
 #[test]

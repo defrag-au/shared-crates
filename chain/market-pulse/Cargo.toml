@@ -1,0 +1,26 @@
+[package]
+name = "market-pulse"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "A chain's market pulse — sales, listings and mints as they happen — on the wire between a pulse host and the pages that draw it, with the short-lived token that gates the socket"
+
+# Pure Rust and no wasm-bindgen anywhere in the tree, so the same crate builds into the
+# pulse Durable Object, a macroquad page under miniquad, and a site worker that only
+# relays a token. Nothing here reads a clock or does I/O: every caller passes `now`.
+[dependencies]
+# The envelope the host translates from, and the identities and prices the wire reuses
+# rather than re-inventing. Default features only — the OpenSea translation stays with
+# whoever holds the socket.
+chain-events = { path = "../chain-events" }
+serde = { workspace = true, features = ["derive"] }
+# The socket's envelopes. Its own dependencies are serde and MessagePack, so a page
+# naming the pulse's message types costs nothing it would not already pay for ui-flow.
+ui-flow-protocol = { path = "../../ui/ui-flow-protocol" }
+
+# The pulse token: base64url JSON claims, a dot, an HMAC-SHA256 tag. All three are
+# pure Rust and already in the workspace's lock (hmac 0.12 pairs with sha2 0.10).
+base64 = "0.22"
+hmac = "0.12"
+serde_json = { workspace = true }
+sha2 = { workspace = true }

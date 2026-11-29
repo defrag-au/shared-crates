@@ -84,9 +84,9 @@ impl Rules {
     }
 
     fn allowed(&self, a: &str, b: &str) -> bool {
-        self.allow.iter().any(|(x, y)| {
-            (matches(x, a) && matches(y, b)) || (matches(x, b) && matches(y, a))
-        })
+        self.allow
+            .iter()
+            .any(|(x, y)| (matches(x, a) && matches(y, b)) || (matches(x, b) && matches(y, a)))
     }
 }
 
@@ -331,8 +331,16 @@ fn crossing(a: &[Vec3; 3], b: &[Vec3; 3]) -> Option<(Vec3, Vec3)> {
     let (a0, a1) = cut(a, da);
     let (b0, b1) = cut(b, db);
     let along = |p: Vec3| p.dot(line);
-    let (a0, a1) = if along(a0) <= along(a1) { (a0, a1) } else { (a1, a0) };
-    let (b0, b1) = if along(b0) <= along(b1) { (b0, b1) } else { (b1, b0) };
+    let (a0, a1) = if along(a0) <= along(a1) {
+        (a0, a1)
+    } else {
+        (a1, a0)
+    };
+    let (b0, b1) = if along(b0) <= along(b1) {
+        (b0, b1)
+    } else {
+        (b1, b0)
+    };
     let start = if along(a0) >= along(b0) { a0 } else { b0 };
     let end = if along(a1) <= along(b1) { a1 } else { b1 };
     (along(end) - along(start) > TOUCH * line.length()).then_some((start, end))
@@ -406,7 +414,11 @@ mod tests {
         assert_eq!((found[0].a.as_str(), found[0].b.as_str()), ("a", "b"));
         assert!(found[0].length > 0.5, "{}", found[0].dump());
         // The seam is round the middle, where they cross.
-        assert!(found[0].min.x > -0.3 && found[0].max.x < 0.3, "{}", found[0].dump());
+        assert!(
+            found[0].min.x > -0.3 && found[0].max.x < 0.3,
+            "{}",
+            found[0].dump()
+        );
     }
 
     #[test]
@@ -458,7 +470,10 @@ mod tests {
         let a = slab("a/body", Vec3::ZERO, Vec3::new(2.0, 0.4, 0.4));
         let b = slab("b/body", Vec3::ZERO, Vec3::new(0.4, 2.0, 0.4));
         let c = slab("c/body", Vec3::new(0.6, 0.0, 0.0), Vec3::new(0.3, 0.3, 2.0));
-        let one = overlaps(&list(vec![a.clone(), b.clone(), c.clone()]), &Rules::default());
+        let one = overlaps(
+            &list(vec![a.clone(), b.clone(), c.clone()]),
+            &Rules::default(),
+        );
         let two = overlaps(&list(vec![c, b, a]), &Rules::default());
         let lines = |found: &[Overlap]| found.iter().map(Overlap::dump).collect::<Vec<_>>();
         assert_eq!(lines(&one), lines(&two));
