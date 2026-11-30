@@ -33,14 +33,19 @@
 
 pub mod book;
 pub mod feed;
+pub mod record;
 pub mod token;
 pub mod translate;
 pub mod wire;
 
 pub use book::{
-    BookHead, CollectionPart, EstimateError, IngestReport, PulseBook, RestFloor, Watch,
+    BookHead, CollectionMarket, CollectionPart, EstimateError, IngestReport, MarketIngest,
+    PulseBook, RestFloor, Watch,
 };
 pub use feed::{Admitted, Change, Feed, FeedLimits, PulseView};
+pub use record::{
+    MARKET_BATCH_PATH, MARKET_PULSE_PATH, MarketBatch, MarketBatchReply, SaleRecord, sale_record,
+};
 pub use token::{
     Audience, CLAIMS_VERSION, Collections, IssueError, KeyError, KeyRing, MAX_TOKEN_SECS,
     PUBLIC_TOKEN_SECS, PulseClaims, PulseTicket, Scope, TokenError, TokenGrant, TokenKey,

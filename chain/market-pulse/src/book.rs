@@ -406,7 +406,7 @@ impl PulseBook {
     pub fn estimates_wanted(&self, now: u64) -> Vec<AssetType> {
         self.collections
             .iter()
-            .filter(|book| book.estimate == Estimate::Wanted && book.floor(now) != Floor::Unknown)
+            .filter(|book| book.estimate_wanted(now))
             .map(|book| book.collection.clone())
             .collect()
     }
@@ -431,49 +431,9 @@ impl PulseBook {
         history: &[ChainEvent],
         now: u64,
     ) -> Result<PulseDelta, EstimateError> {
-        let book = self.book_mut(collection).ok_or(EstimateError::Unwatched)?;
-        let threshold = match book.floor(now) {
-            Floor::Listed { price, .. } => price.amount,
-            Floor::Empty => u128::MAX,
-            Floor::Unknown => return Err(EstimateError::NoFloorYet),
-        };
-        let mut events: Vec<&ChainEvent> = history
-            .iter()
-            .filter(|event| &event.collection == collection)
-            .collect();
-        events.sort_by_key(|event| event.occurred_at);
-
-        let (_, survivors) = replay(collection, &events, &[]);
-        let phantoms: Vec<String> = survivors
-            .iter()
-            .filter(|ask| ask.is_native() && ask.price.amount < threshold)
-            .map(|ask| ask.order.clone())
-            .collect();
-        let (estimated, _) = replay(collection, &events, &phantoms);
-
-        let observed_from = book
-            .floor_history
-            .iter()
-            .find(|step| step.trace == FloorTrace::Observed)
-            .map_or(now, |step| step.at);
-        let mut merged = History::default();
-        for step in estimated.into_iter().filter(|step| step.at < observed_from) {
-            merged.record_floor(step);
-        }
-        for step in book
-            .floor_history
-            .iter()
-            .filter(|step| step.trace == FloorTrace::Observed)
-        {
-            merged.record_floor(step.clone());
-        }
-        merged.prune(now);
-        book.floor_history = merged.floor;
-        book.estimate = Estimate::Done;
-        Ok(PulseDelta::FloorHistory {
-            collection: collection.clone(),
-            floor: book.floor_history.clone(),
-        })
+        self.book_mut(collection)
+            .ok_or(EstimateError::Unwatched)?
+            .estimate_floor(history, now)
     }
 
     /// What a newly connected page is sent.
@@ -623,6 +583,115 @@ impl CollectionPart {
     }
 }
 
+/// One collection's market, for a host that keeps **one record per collection** — the
+/// collection's own object, fed the collection's envelopes by whoever holds the socket.
+///
+/// The same rules as a [`PulseBook`] collection — the windows, the floor book, REST wins,
+/// the estimate — because it is the same book: a [`CollectionPart`] converts to one and
+/// back, which is how a pulse's stored collection moves to the collection's own host. It
+/// keeps no feed: that is the pulse's, for its pages.
+///
+/// Stored whole (JSON, a few KB to a few hundred: the asks dominate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CollectionMarket(CollectionBook);
+
+/// What [`CollectionMarket::ingest`] did with a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarketIngest {
+    /// Envelopes folded in.
+    pub applied: u32,
+    /// Envelopes for another collection: ignored.
+    pub foreign: u32,
+    /// The stats, when they changed.
+    pub stats: Option<PulseDelta>,
+}
+
+impl CollectionMarket {
+    /// An empty market for `collection`, called `name` on a page.
+    pub fn new(collection: AssetType, name: String) -> Self {
+        Self(CollectionBook::new(Watch { collection, name }))
+    }
+
+    pub fn collection(&self) -> &AssetType {
+        &self.0.collection
+    }
+
+    /// Renames it. Takes effect in the next [`Self::pulse`].
+    pub fn set_name(&mut self, name: String) {
+        self.0.name = name;
+    }
+
+    /// Folds envelopes in — stream frames and catch-up pages alike, any order, any number of
+    /// times — then moves the windows to `now`.
+    pub fn ingest(&mut self, events: &[ChainEvent], now: u64) -> MarketIngest {
+        let mut applied = 0u32;
+        let mut foreign = 0u32;
+        for event in events {
+            if event.collection == self.0.collection {
+                self.0.observe(event);
+                applied += 1;
+            } else {
+                foreign += 1;
+            }
+        }
+        MarketIngest {
+            applied,
+            foreign,
+            stats: self.0.restat(now),
+        }
+    }
+
+    /// The socket holder was not hearing the stream for a while: a book checked empty is no
+    /// longer vouched for. As [`PulseBook::gap`], for one collection.
+    pub fn gap(&mut self) {
+        self.0.emptiness = Emptiness::Unproven;
+    }
+
+    /// Moves the windows to `now`. The stats when they changed.
+    pub fn restat(&mut self, now: u64) -> Option<PulseDelta> {
+        self.0.restat(now)
+    }
+
+    /// Applies a REST check of the floor. See [`PulseBook::check_floor`].
+    pub fn check_floor(&mut self, found: RestFloor, now: u64) -> Option<PulseDelta> {
+        self.0.apply_rest(found);
+        self.0.restat(now)
+    }
+
+    /// Whether the floor before the host watched still wants an estimate and can be anchored.
+    /// See [`PulseBook::estimates_wanted`].
+    pub fn estimate_wanted(&self, now: u64) -> bool {
+        self.0.estimate_wanted(now)
+    }
+
+    /// See [`PulseBook::estimate_floor`]. Never [`EstimateError::Unwatched`].
+    pub fn estimate_floor(
+        &mut self,
+        history: &[ChainEvent],
+        now: u64,
+    ) -> Result<PulseDelta, EstimateError> {
+        self.0.estimate_floor(history, now)
+    }
+
+    /// The collection as a page is sent it: stats as last restated, and the day's history.
+    pub fn pulse(&self) -> CollectionPulse {
+        self.0.pulse()
+    }
+}
+
+impl From<CollectionPart> for CollectionMarket {
+    fn from(part: CollectionPart) -> Self {
+        Self(part.0)
+    }
+}
+
+impl From<CollectionMarket> for CollectionPart {
+    fn from(market: CollectionMarket) -> Self {
+        Self(market.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CollectionBook {
     collection: AssetType,
@@ -684,6 +753,61 @@ impl CollectionBook {
             sales,
             floor: self.floor_history.clone(),
         }
+    }
+
+    /// See [`PulseBook::estimate_floor`].
+    fn estimate_floor(
+        &mut self,
+        history: &[ChainEvent],
+        now: u64,
+    ) -> Result<PulseDelta, EstimateError> {
+        let collection = self.collection.clone();
+        let threshold = match self.floor(now) {
+            Floor::Listed { price, .. } => price.amount,
+            Floor::Empty => u128::MAX,
+            Floor::Unknown => return Err(EstimateError::NoFloorYet),
+        };
+        let mut events: Vec<&ChainEvent> = history
+            .iter()
+            .filter(|event| event.collection == collection)
+            .collect();
+        events.sort_by_key(|event| event.occurred_at);
+
+        let (_, survivors) = replay(&collection, &events, &[]);
+        let phantoms: Vec<String> = survivors
+            .iter()
+            .filter(|ask| ask.is_native() && ask.price.amount < threshold)
+            .map(|ask| ask.order.clone())
+            .collect();
+        let (estimated, _) = replay(&collection, &events, &phantoms);
+
+        let observed_from = self
+            .floor_history
+            .iter()
+            .find(|step| step.trace == FloorTrace::Observed)
+            .map_or(now, |step| step.at);
+        let mut merged = History::default();
+        for step in estimated.into_iter().filter(|step| step.at < observed_from) {
+            merged.record_floor(step);
+        }
+        for step in self
+            .floor_history
+            .iter()
+            .filter(|step| step.trace == FloorTrace::Observed)
+        {
+            merged.record_floor(step.clone());
+        }
+        merged.prune(now);
+        self.floor_history = merged.floor;
+        self.estimate = Estimate::Done;
+        Ok(PulseDelta::FloorHistory {
+            collection,
+            floor: self.floor_history.clone(),
+        })
+    }
+
+    fn estimate_wanted(&self, now: u64) -> bool {
+        self.estimate == Estimate::Wanted && self.floor(now) != Floor::Unknown
     }
 
     fn apply_rest(&mut self, found: RestFloor) {
@@ -1057,6 +1181,40 @@ mod tests {
         // Two event deltas and one stats delta.
         assert_eq!(deltas.len(), 3);
         assert!(matches!(deltas[2], PulseDelta::Stats { .. }));
+    }
+
+    /// A collection's own host keeps the same market the pulse did: the same stats from the
+    /// same envelopes, a resend counted once, another collection's envelopes refused — and a
+    /// pulse's stored part becomes its market whole.
+    #[test]
+    fn a_collection_market_agrees_with_the_pulse_book() {
+        let batch = [
+            sold("7", 5, NOW, "0xtx"),
+            transferred("7", NOW, "0xtx"),
+            listed("9", "ask-9", 4),
+        ];
+        let mut pulse = book();
+        pulse.ingest(&batch, NOW);
+
+        let mut market = CollectionMarket::new(syndicate(), "Syndicate".to_string());
+        let first = market.ingest(&batch, NOW);
+        assert_eq!((first.applied, first.foreign), (3, 0));
+        assert!(first.stats.is_some());
+        let again = market.ingest(&batch, NOW);
+        assert_eq!(again.stats, None, "a resend moves nothing");
+        assert_eq!(market.pulse().stats, stats(&pulse));
+
+        let mut elsewhere = listed("9", "ask-x", 1);
+        elsewhere.collection = initiates();
+        assert_eq!(market.ingest(&[elsewhere], NOW).foreign, 1);
+
+        let (_, parts) = pulse.to_parts();
+        let part = parts
+            .into_iter()
+            .find(|part| part.collection() == &syndicate())
+            .unwrap();
+        let moved = CollectionMarket::from(part);
+        assert_eq!(moved.pulse(), market.pulse());
     }
 
     #[test]

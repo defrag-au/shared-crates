@@ -212,6 +212,22 @@
             : null;
     }
 
+    // The page Enter opens, while the game has something picked: opened from the
+    // key's own handler, since only that is allowed to. Pages only — Enter never
+    // follows a wallet link — and checked against the same shape a tap's is. A
+    // held key's repeats do not open it again.
+    let keyLink = null;
+
+    document.addEventListener('keydown', function (e) {
+        if (!keyLink || e.key !== 'Enter' || e.repeat) return;
+        window.open(keyLink, '_blank', 'noopener,noreferrer');
+    }, { capture: true });
+
+    function platform_key_link(kind, url_js) {
+        const url = consume_js_object(url_js);
+        keyLink = kind === LINK_PAGE && PAGE_SHAPE.test(url) ? url : null;
+    }
+
     // 0: no fullscreen here (an iPhone's Safari, an embed that does not allow
     // it), 1: windowed, 2: fullscreen.
     function platform_fullscreen_state() {
@@ -313,9 +329,17 @@
         }
         pending = fetchImagePng(url);
         images.set(url, pending);
-        pending.catch(function () {
-            if (images.get(url) === pending) images.delete(url);
-        });
+        pending
+            .then(function (png) {
+                // In hand: a share can use it inside a tap without waiting.
+                readyImages.set(url, png);
+                while (readyImages.size > IMAGE_CAP) {
+                    readyImages.delete(readyImages.keys().next().value);
+                }
+            })
+            .catch(function () {
+                if (images.get(url) === pending) images.delete(url);
+            });
         while (images.size > IMAGE_CAP) {
             images.delete(images.keys().next().value);
         }
@@ -365,6 +389,123 @@
         return state === 'pending' ? 0 : 2;
     }
 
+    // ── Sharing an image ────────────────────────────────────────────────────
+    //
+    // The device's share sheet (`navigator.share` with a file): on a phone it
+    // hands the picture to X, Discord or Photos already attached, where a post
+    // link can only carry text. The browser allows it only inside a tap's
+    // activation, and on Safari a wait for a fetch can spend that, so the file
+    // is made synchronously: a `data:` URL is decoded on the spot, and any
+    // other URL must have been warmed (`platform_clipboard_prepare_image`)
+    // and finished first.
+    let nextShare = 1;
+    const shares = new Map();
+    // Warmed images, once their PNG is in hand: what a share can use at once.
+    const readyImages = new Map();
+
+    function dataUrlFile(url, name) {
+        const m = /^data:([^;,]+);base64,(.*)$/.exec(url);
+        if (!m) return null;
+        const bin = atob(m[2]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new File([bytes], name, { type: m[1] });
+    }
+
+    function shareFile(url, name) {
+        const file = dataUrlFile(url, name);
+        if (file) return file;
+        const png = readyImages.get(url);
+        return png ? new File([png], name, { type: 'image/png' }) : null;
+    }
+
+    // Whether this browser can share a file at all: asked with a stand-in, so
+    // a page can say "share" or "copy" before anything is drawn.
+    function platform_share_files_supported() {
+        try {
+            if (!navigator.canShare || !navigator.share) return 0;
+            const probe = new File([new Uint8Array([0])], 'probe.png', { type: 'image/png' });
+            return navigator.canShare({ files: [probe] }) ? 1 : 0;
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    // Whether the page's main pointer is a finger: a phone or a tablet. A
+    // desktop's share sheet offers Mail and Notes, not X or Discord (a website
+    // and an app that take no shares there), so a page may want the sheet only
+    // where it reaches the apps people post from.
+    function platform_touch_primary() {
+        try {
+            return window.matchMedia && window.matchMedia('(pointer: coarse)').matches ? 1 : 0;
+        } catch (e) {
+            return 0;
+        }
+    }
+
+    function platform_share_image(url_js, name_js, text_js) {
+        const id = nextShare++;
+        const url = consume_js_object(url_js);
+        const name = consume_js_object(name_js);
+        const text = consume_js_object(text_js);
+        shares.set(id, 'pending');
+        let file = null;
+        try {
+            file = shareFile(url, name);
+        } catch (e) {
+            console.warn('platform: the image would not decode for sharing', e);
+        }
+        if (!file) {
+            shares.set(id, 'notready');
+            return id;
+        }
+        const data = { files: [file] };
+        if (text) data.text = text;
+        if (!navigator.canShare || !navigator.share || !navigator.canShare(data)) {
+            shares.set(id, 'unsupported');
+            return id;
+        }
+        try {
+            navigator
+                .share(data)
+                .then(function () {
+                    shares.set(id, 'ok');
+                })
+                .catch(function (e) {
+                    // Closing the sheet is a choice, not a failure.
+                    shares.set(id, e && e.name === 'AbortError' ? 'cancelled' : 'failed');
+                    if (!(e && e.name === 'AbortError')) {
+                        console.warn('platform: the browser refused the share', e);
+                    }
+                });
+        } catch (e) {
+            shares.set(id, 'failed');
+            console.warn('platform: the browser refused the share', e);
+        }
+        return id;
+    }
+
+    // 0 pending, 1 shared, 2 cancelled, 3 unsupported, 4 not ready, 5 failed.
+    // An unknown id is a failed share: it is never a reason to spin.
+    function platform_share_poll(id) {
+        const state = shares.get(id);
+        if (state && state !== 'pending') shares.delete(id);
+        switch (state) {
+            case 'pending':
+                return 0;
+            case 'ok':
+                return 1;
+            case 'cancelled':
+                return 2;
+            case 'unsupported':
+                return 3;
+            case 'notready':
+                return 4;
+            default:
+                return 5;
+        }
+    }
+
     // Each time the page comes back to the visitor: the tab is shown again or
     // the window takes focus again (a tab switch usually fires both, and a
     // wallet extension's popup closing fires the second). The game compares
@@ -385,10 +526,15 @@
     register_plugin = function (importObject) {
         importObject.env.platform_focus_returns = platform_focus_returns;
         importObject.env.platform_link_zone = platform_link_zone;
+        importObject.env.platform_key_link = platform_key_link;
         importObject.env.platform_clipboard_write = platform_clipboard_write;
         importObject.env.platform_clipboard_prepare_image = platform_clipboard_prepare_image;
         importObject.env.platform_clipboard_copy_image = platform_clipboard_copy_image;
         importObject.env.platform_clipboard_image_poll = platform_clipboard_image_poll;
+        importObject.env.platform_share_files_supported = platform_share_files_supported;
+        importObject.env.platform_touch_primary = platform_touch_primary;
+        importObject.env.platform_share_image = platform_share_image;
+        importObject.env.platform_share_poll = platform_share_poll;
         importObject.env.platform_fullscreen_zone = platform_fullscreen_zone;
         importObject.env.platform_fullscreen_state = platform_fullscreen_state;
         importObject.env.platform_random_bytes = platform_random_bytes;
@@ -403,9 +549,9 @@
 
     // v2 added the storage calls, v3 the page's host and path, v4 fullscreen,
     // v5 the text clipboard, v6 the focus count, v7 link zones, v8 the image
-    // clipboard, v9 typed links (a kind beside the address). A consumer whose
-    // committed `platform.js` predates it fails the handshake at instantiate
-    // rather than calling a stubbed function — which is why the Rust export and
-    // this number move together.
-    miniquad_add_plugin({ register_plugin, version: 9, name: 'platform' });
+    // clipboard, v9 typed links (a kind beside the address), v10 the share
+    // sheet and the Enter key's link. A consumer whose committed `platform.js` predates it fails the
+    // handshake at instantiate rather than calling a stubbed function — which
+    // is why the Rust export and this number move together.
+    miniquad_add_plugin({ register_plugin, version: 10, name: 'platform' });
 })();
