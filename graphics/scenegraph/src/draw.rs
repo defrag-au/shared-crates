@@ -1,26 +1,27 @@
-/// Phase timer for [`FlattenCost`]. `wasm32-unknown-unknown` has no clock
-/// (`Instant::now` panics there, on the first flatten), so phases read 0 in
-/// the browser. The cost is a pane metric, never part of a dump.
-struct Stopwatch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+/// Phase timer for [`FlattenCost`] and a backend's [`crate::perf`] phases.
+/// `wasm32-unknown-unknown` has no clock (`Instant::now` panics there, on
+/// the first flatten), so phases read 0 in the browser. The cost is a pane
+/// metric, never part of a dump.
+pub struct Stopwatch(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
 
 impl Stopwatch {
     #[cfg(not(target_arch = "wasm32"))]
-    fn start() -> Self {
+    pub fn start() -> Self {
         Self(std::time::Instant::now())
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn start() -> Self {
+    pub fn start() -> Self {
         Self()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn us(&self) -> u64 {
+    pub fn us(&self) -> u64 {
         self.0.elapsed().as_micros() as u64
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn us(&self) -> u64 {
+    pub fn us(&self) -> u64 {
         0
     }
 }
@@ -29,31 +30,38 @@ use crate::error::Error;
 use crate::font::Fonts;
 use crate::geom::Geometry;
 use crate::images::Images;
-use crate::kind::{Kind, Lamp, Prim, DEFAULT_FOV};
-use crate::material::{Materials, Shade};
+use crate::kind::{Kind, Lamp, Prim, Projection};
+use crate::material::{Finish, Materials, Shade};
 use crate::math::{
-    compact_f, lerp_uv, mat4_inverse, mat4_look_at, mat4_mul, mat4_perspective, ray_triangle,
-    transform_dir, transform_point, unproject, Mat4, NormalXf, Vec3,
+    compact_f, lerp_uv, mat4_inverse, mat4_look_at, mat4_mul, mat4_ortho, mat4_perspective,
+    ray_triangle, transform_dir, transform_point, unproject, Mat4, NormalXf, Vec3,
 };
 use crate::scene::Scene;
+
+/// Near and far planes of every projection. Exported because a camera's depth
+/// is part of its contract: an orthographic view has to place its eye far
+/// enough back that the scene falls inside this range, and it cannot know how
+/// far that is without these two numbers.
+pub const NEAR: f32 = 0.05;
+pub const FAR: f32 = 80.0;
 
 #[derive(Clone, Debug)]
 pub struct CameraParams {
     pub eye: Vec3,
     pub at: Vec3,
     pub up: Vec3,
-    pub fov: f32,
+    pub projection: Projection,
     pub name: String,
 }
 
 impl CameraParams {
-    /// Rest-pose look. Up is +Y, fov is [`DEFAULT_FOV`].
+    /// Rest-pose look. Up is +Y, projection is [`Projection::default`].
     pub fn look(name: impl Into<String>, eye: Vec3, at: Vec3) -> Self {
         Self {
             eye,
             at,
             up: Vec3::Y,
-            fov: DEFAULT_FOV,
+            projection: Projection::default(),
             name: name.into(),
         }
     }
@@ -61,8 +69,41 @@ impl CameraParams {
 
 #[derive(Clone, Copy, Debug)]
 pub enum WorldLamp {
-    Dir { dir: Vec3 },
-    Point { pos: Vec3, range: f32 },
+    Dir {
+        dir: Vec3,
+    },
+    Point {
+        pos: Vec3,
+        range: f32,
+    },
+    /// `dir` is the unit direction the cone opens along; `cone` its full
+    /// angle, radians.
+    Spot {
+        pos: Vec3,
+        dir: Vec3,
+        range: f32,
+        cone: f32,
+    },
+}
+
+impl WorldLamp {
+    /// How much of a spot's light reaches a point in direction `to_point`
+    /// (unit, from the lamp): 1 inside the cone's core, 0 outside the cone,
+    /// smooth over its outer [`crate::SPOT_BLEND`] share. The one falloff
+    /// every backend uses.
+    pub fn spot_factor(dir: Vec3, cone: f32, to_point: Vec3) -> f32 {
+        let (outer, inner) = spot_cosines(cone);
+        let c = dir.dot(to_point);
+        let t = ((c - outer) / (inner - outer).max(1e-6)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+}
+
+/// A cone's outer and inner cosines: its edge, and where its soft fall-off
+/// begins.
+pub fn spot_cosines(cone: f32) -> (f32, f32) {
+    let half = cone * 0.5;
+    ((half).cos(), (half * (1.0 - crate::SPOT_BLEND)).cos())
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +121,7 @@ pub struct WorldQuad {
     pub h: f32,
     pub shade: Shade,
     pub color: [u8; 4],
+    pub finish: Finish,
     pub image: Option<String>,
     /// World-space centre.
     pub centre: Vec3,
@@ -112,6 +154,7 @@ pub struct WorldMesh {
     pub geom: Option<String>,
     pub shade: Shade,
     pub color: [u8; 4],
+    pub finish: Finish,
     pub image: Option<String>,
     pub centre: Vec3,
     /// World-space local +X / +Y half-extents (flatten only; not in the dump).
@@ -127,6 +170,12 @@ pub struct WorldMesh {
     /// World pos, normal, uv, rgb tint.
     pub verts: Vec<(Vec3, Vec3, [f32; 2], [f32; 3])>,
     pub indices: Vec<u16>,
+    /// Where the surface is worn, per vertex (same order as `verts`):
+    /// `[occlusion, edge]`, each 0..1 — how crowded the vertex is (dirt
+    /// gathers there) and how exposed a convex edge it sits on (paint wears
+    /// there). Empty until [`crate::ao::bake`] fills it; never in a dump. A
+    /// backend's look reads it or ignores it.
+    pub wear: Vec<[f32; 2]>,
 }
 
 impl WorldMesh {
@@ -170,6 +219,16 @@ impl WorldLabel {
             Vec3::new(c.x + x.x + y.x, c.y + x.y + y.y, c.z + x.z + y.z),
             Vec3::new(c.x - x.x + y.x, c.y - x.y + y.y, c.z - x.z + y.z),
         ]
+    }
+}
+
+/// ` rough=` / ` metal=` on a draw dump line, each only off its default.
+fn dump_finish(finish: Finish, out: &mut String) {
+    if finish.roughness != Finish::DEFAULT.roughness {
+        out.push_str(&format!(" rough={}", compact_f(finish.roughness)));
+    }
+    if finish.metallic != Finish::DEFAULT.metallic {
+        out.push_str(&format!(" metal={}", compact_f(finish.metallic)));
     }
 }
 
@@ -237,17 +296,205 @@ pub struct DrawList {
     pub meshes: Vec<WorldMesh>,
     pub labels: Vec<WorldLabel>,
     pub cost: FlattenCost,
+    /// A fingerprint of everything but the camera — lights, quads, meshes,
+    /// labels — taken at flatten. Equal fingerprints mean the same geometry,
+    /// so a backend can keep it uploaded across frames that only move the
+    /// camera. Edit the prims in place and [`DrawList::refingerprint`].
+    pub geometry: u64,
+}
+
+/// The hasher behind [`DrawList::geometry`]: a multiply-rotate mix, fast over
+/// the hundreds of thousands of floats a big list carries. Not stable across
+/// versions and not collision-resistant against an adversary — it only has
+/// to tell one flatten's geometry from another's.
+struct Fingerprint(u64);
+
+impl std::hash::Hasher for Fingerprint {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+}
+
+impl Fingerprint {
+    fn f2(&mut self, a: f32, b: f32) {
+        use std::hash::Hasher;
+        self.write_u64(u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32));
+    }
+
+    fn v3(&mut self, v: Vec3) {
+        use std::hash::Hasher;
+        self.f2(v.x, v.y);
+        self.write_u32(v.z.to_bits());
+    }
+}
+
+fn fingerprint(
+    lights: &[LightParams],
+    quads: &[WorldQuad],
+    meshes: &[WorldMesh],
+    labels: &[WorldLabel],
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = Fingerprint(0xcbf2_9ce4_8422_2325);
+    h.write_usize(lights.len());
+    for l in lights {
+        match l.lamp {
+            WorldLamp::Dir { dir } => {
+                h.write_u32(0);
+                h.v3(dir);
+            }
+            WorldLamp::Point { pos, range } => {
+                h.write_u32(1);
+                h.v3(pos);
+                h.write_u32(range.to_bits());
+            }
+            WorldLamp::Spot {
+                pos,
+                dir,
+                range,
+                cone,
+            } => {
+                h.write_u32(2);
+                h.v3(pos);
+                h.v3(dir);
+                h.f2(range, cone);
+            }
+        }
+        l.color.hash(&mut h);
+        h.write_u32(l.intensity.to_bits());
+    }
+    h.write_usize(quads.len());
+    for q in quads {
+        q.name.hash(&mut h);
+        std::mem::discriminant(&q.shade).hash(&mut h);
+        q.color.hash(&mut h);
+        h.f2(q.finish.roughness, q.finish.metallic);
+        q.image.hash(&mut h);
+        h.v3(q.centre);
+        h.v3(q.axis_x);
+        h.v3(q.axis_y);
+        h.v3(q.normal);
+    }
+    h.write_usize(meshes.len());
+    for m in meshes {
+        m.name.hash(&mut h);
+        std::mem::discriminant(&m.shade).hash(&mut h);
+        m.color.hash(&mut h);
+        h.f2(m.finish.roughness, m.finish.metallic);
+        m.image.hash(&mut h);
+        m.image_back.hash(&mut h);
+        m.rim_index.hash(&mut h);
+        m.back_index.hash(&mut h);
+        h.write_usize(m.verts.len());
+        for (p, n, uv, rgb) in &m.verts {
+            h.v3(*p);
+            h.v3(*n);
+            h.f2(uv[0], uv[1]);
+            h.f2(rgb[0], rgb[1]);
+            h.write_u32(rgb[2].to_bits());
+        }
+        m.indices.hash(&mut h);
+        h.write_usize(m.wear.len());
+        for w in &m.wear {
+            h.f2(w[0], w[1]);
+        }
+    }
+    h.write_usize(labels.len());
+    for l in labels {
+        l.name.hash(&mut h);
+        std::mem::discriminant(&l.shade).hash(&mut h);
+        l.color.hash(&mut h);
+        h.v3(l.centre);
+        h.v3(l.normal);
+        h.write_usize(l.glyphs.len());
+        for g in &l.glyphs {
+            for (c, uv) in g.corners.iter().zip(&g.uv) {
+                h.v3(*c);
+                h.f2(uv[0], uv[1]);
+            }
+            g.atlas.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// The tag that marks a node — and everything under it — as dynamic: posed
+/// afresh every frame (a billboard turned to the eye, a bubble rising), so a
+/// backend keeps it out of the geometry it holds resident and re-sends only
+/// it. A tag, not a kind: the node is the same document either way.
+pub const DYNAMIC: &str = "dynamic";
+
+/// Which prims a flatten keeps, by [`DYNAMIC`]. Lights are in every layer:
+/// the frame is lit as one, whichever layer a backend takes its lamps from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layer {
+    /// Every prim: the whole document.
+    #[default]
+    All,
+    /// What stays put between frames: everything not dynamic.
+    Static,
+    /// Only the dynamic nodes and their descendants.
+    Dynamic,
+}
+
+impl Layer {
+    fn keeps(self, dynamic: bool) -> bool {
+        match self {
+            Layer::All => true,
+            Layer::Static => !dynamic,
+            Layer::Dynamic => dynamic,
+        }
+    }
+}
+
+impl Scene {
+    /// Every node that is dynamic: tagged [`DYNAMIC`], or under a node that
+    /// is.
+    pub fn dynamic_nodes(&self) -> std::collections::HashSet<&str> {
+        let mut out = std::collections::HashSet::new();
+        if self.tagged(DYNAMIC).next().is_none() {
+            return out;
+        }
+        for n in self.visit_order() {
+            let under = n.parent.as_deref().is_some_and(|p| out.contains(p));
+            if under || n.tags.iter().any(|t| t == DYNAMIC) {
+                out.insert(n.name.as_str());
+            }
+        }
+        out
+    }
 }
 
 fn camera_of(scene: &Scene) -> Result<CameraParams, Error> {
     let cam_name = scene.active_camera_name().ok_or(Error::NoCamera)?;
     let cam_node = scene.get(cam_name).ok_or(Error::NoCamera)?;
     match &cam_node.kind {
-        Kind::Camera { eye, at, up, fov } => Ok(CameraParams {
+        Kind::Camera {
+            eye,
+            at,
+            up,
+            projection,
+        } => Ok(CameraParams {
             eye: *eye,
             at: *at,
             up: *up,
-            fov: *fov,
+            projection: *projection,
             name: cam_node.name.clone(),
         }),
         _ => Err(Error::NoCamera),
@@ -269,20 +516,25 @@ impl Scene {
         };
         if let Some(node) = self.get_mut(name) {
             match &mut node.kind {
-                Kind::Camera { eye, at, up, fov } => {
+                Kind::Camera {
+                    eye,
+                    at,
+                    up,
+                    projection,
+                } => {
                     *eye = cam.eye;
                     *at = cam.at;
                     *up = cam.up;
-                    *fov = cam.fov;
+                    *projection = cam.projection;
                     return Ok(());
                 }
                 _ => return Err(Error::KindKey(node.kind.of(), "camera")),
             }
         }
         let mut node = crate::node::Node::camera(name, cam.eye, cam.at);
-        if let Kind::Camera { up, fov, .. } = &mut node.kind {
+        if let Kind::Camera { up, projection, .. } = &mut node.kind {
             *up = cam.up;
-            *fov = cam.fov;
+            *projection = cam.projection;
         }
         self.insert(node)?;
         Ok(())
@@ -298,10 +550,32 @@ impl Scene {
         materials: &Materials,
         fonts: &mut Fonts,
     ) -> Result<DrawList, Error> {
+        self.draw_list_layer(geometry, materials, fonts, Layer::All)
+    }
+
+    /// [`Self::draw_list_with`] over one [`Layer`]: the static room once,
+    /// the few dynamic nodes every frame. Each list's
+    /// [`DrawList::geometry`] covers only its own prims, so a pose of the
+    /// dynamic nodes leaves the static list's fingerprint — and whatever a
+    /// backend keyed by it — alone.
+    pub fn draw_list_layer(
+        &self,
+        geometry: &Geometry,
+        materials: &Materials,
+        fonts: &mut Fonts,
+        layer: Layer,
+    ) -> Result<DrawList, Error> {
         let camera = camera_of(self)?;
         let t_matrix = Stopwatch::start();
         let worlds = self.world_matrices()?;
         let matrix_us = t_matrix.us();
+        let dynamic = match layer {
+            Layer::All => std::collections::HashSet::new(),
+            Layer::Static | Layer::Dynamic => self.dynamic_nodes(),
+        };
+        let kept = |n: &crate::node::Node| {
+            matches!(n.kind, Kind::Light { .. }) || layer.keeps(dynamic.contains(n.name.as_str()))
+        };
 
         let mut lights = Vec::new();
         let mut quads = Vec::new();
@@ -309,6 +583,9 @@ impl Scene {
         let mut labels = Vec::new();
         let t_prims = Stopwatch::start();
         for n in self.nodes() {
+            if !kept(n) {
+                continue;
+            }
             let m = *worlds
                 .get(&n.name)
                 .ok_or_else(|| Error::UnknownNode(n.name.clone()))?;
@@ -325,6 +602,12 @@ impl Scene {
                         Lamp::Point { range } => WorldLamp::Point {
                             pos: transform_point(m, Vec3::ZERO),
                             range: *range,
+                        },
+                        Lamp::Spot { dir, range, cone } => WorldLamp::Spot {
+                            pos: transform_point(m, Vec3::ZERO),
+                            dir: transform_dir(m, *dir).normalized(),
+                            range: *range,
+                            cone: *cone,
                         },
                     };
                     lights.push(LightParams {
@@ -356,6 +639,7 @@ impl Scene {
                         h: *h,
                         shade: surf.shade,
                         color: surf.color,
+                        finish: surf.finish,
                         image: surf.image.clone(),
                         centre,
                         axis_x,
@@ -453,6 +737,7 @@ impl Scene {
                             geom: geom.clone(),
                             shade: surf.shade,
                             color: surf.color,
+                            finish: surf.finish,
                             image: surf.image.clone(),
                             image_back: surf.image_back.clone(),
                             rim_index: tess.rim_index,
@@ -463,6 +748,7 @@ impl Scene {
                             axis_z,
                             verts,
                             indices: tess.indices.clone(),
+                            wear: Vec::new(),
                         });
                     }
                 }
@@ -482,6 +768,9 @@ impl Scene {
             else {
                 continue;
             };
+            if !kept(n) {
+                continue;
+            }
             let m = *worlds
                 .get(&n.name)
                 .ok_or_else(|| Error::UnknownNode(n.name.clone()))?;
@@ -520,6 +809,7 @@ impl Scene {
             });
         }
         let labels_us = t_labels.us();
+        let geometry = fingerprint(&lights, &quads, &meshes, &labels);
 
         Ok(DrawList {
             camera,
@@ -532,11 +822,49 @@ impl Scene {
                 prims_us,
                 labels_us,
             },
+            geometry,
         })
     }
 }
 
 impl DrawList {
+    /// Retake [`Self::geometry`] after editing the prims in place.
+    pub fn refingerprint(&mut self) {
+        self.geometry = fingerprint(&self.lights, &self.quads, &self.meshes, &self.labels);
+    }
+
+    /// Keep only `layer`'s prims of a list flattened from `scene` (lights
+    /// stay), and retake the fingerprint. For a list already flattened
+    /// whole — and perhaps edited in place since, a bake into its vertex
+    /// tints — that a backend should hold resident without its dynamic
+    /// nodes: the same prims [`Scene::draw_list_layer`] would keep.
+    pub fn retain_layer(&mut self, scene: &Scene, layer: Layer) {
+        if layer == Layer::All {
+            return;
+        }
+        let dynamic = scene.dynamic_nodes();
+        let keep = |name: &str| layer.keeps(dynamic.contains(name));
+        self.quads.retain(|q| keep(&q.name));
+        self.meshes.retain(|m| keep(&m.name));
+        self.labels.retain(|l| keep(&l.name));
+        self.refingerprint();
+    }
+
+    /// The closest hit across several lists drawn as one frame — a static
+    /// list and its dynamic one — as [`Self::hit_ndc_with`] finds it in each.
+    pub fn hit_ndc_across<'a>(
+        lists: &[&'a DrawList],
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+        images: &Images,
+    ) -> Option<Hit<'a>> {
+        lists
+            .iter()
+            .filter_map(|l| l.hit_ndc_with(ndc_x, ndc_y, aspect, images))
+            .min_by(|a, b| a.t.total_cmp(&b.t))
+    }
+
     /// Walk/orbit only move the camera. World prims stay; retarget view.
     pub fn set_camera_from(&mut self, scene: &Scene) -> Result<(), Error> {
         self.camera = camera_of(scene)?;
@@ -567,8 +895,12 @@ impl DrawList {
     /// Tight agent view of what will be drawn — no matrices.
     pub fn dump(&self) -> String {
         let mut out = String::from("draw\n");
+        let projection = match self.camera.projection {
+            Projection::Perspective { fov } => format!("fov={}", compact_f(fov)),
+            Projection::Ortho { span } => format!("span={}", compact_f(span)),
+        };
         out.push_str(&format!(
-            "cam {} eye={},{},{} at={},{},{} fov={}\n",
+            "cam {} eye={},{},{} at={},{},{} {projection}\n",
             self.camera.name,
             compact_f(self.camera.eye.x),
             compact_f(self.camera.eye.y),
@@ -576,7 +908,6 @@ impl DrawList {
             compact_f(self.camera.at.x),
             compact_f(self.camera.at.y),
             compact_f(self.camera.at.z),
-            compact_f(self.camera.fov),
         ));
         for l in &self.lights {
             match l.lamp {
@@ -601,6 +932,26 @@ impl DrawList {
                         compact_f(l.intensity),
                     ));
                 }
+                WorldLamp::Spot {
+                    pos,
+                    dir,
+                    range,
+                    cone,
+                } => {
+                    out.push_str(&format!(
+                        "lit {} Spot at={},{},{} dir={},{},{} range={} cone={} i={}\n",
+                        l.name,
+                        compact_f(pos.x),
+                        compact_f(pos.y),
+                        compact_f(pos.z),
+                        compact_f(dir.x),
+                        compact_f(dir.y),
+                        compact_f(dir.z),
+                        compact_f(range),
+                        compact_f(cone),
+                        compact_f(l.intensity),
+                    ));
+                }
             }
         }
         for q in &self.quads {
@@ -621,6 +972,7 @@ impl DrawList {
                 out.push_str(" sh=");
                 out.push_str(q.shade.as_str());
             }
+            dump_finish(q.finish, &mut out);
             out.push('\n');
         }
         for mesh in &self.meshes {
@@ -648,6 +1000,7 @@ impl DrawList {
                 out.push_str(" sh=");
                 out.push_str(mesh.shade.as_str());
             }
+            dump_finish(mesh.finish, &mut out);
             out.push('\n');
         }
         for lab in &self.labels {
@@ -681,7 +1034,10 @@ impl DrawList {
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = mat4_look_at(self.camera.eye, self.camera.at, self.camera.up);
-        let proj = mat4_perspective(self.camera.fov, aspect, 0.05, 80.0);
+        let proj = match self.camera.projection {
+            Projection::Perspective { fov } => mat4_perspective(fov, aspect, NEAR, FAR),
+            Projection::Ortho { span } => mat4_ortho(span, aspect, NEAR, FAR),
+        };
         mat4_mul(proj, view)
     }
 
@@ -872,9 +1228,13 @@ impl DrawList {
             return None;
         }
         let inv = mat4_inverse(self.view_proj(aspect))?;
+        // Both projections give a straight line through the clip box, so the
+        // ray is the near point to the far point. Unprojecting the eye instead
+        // is only right for a perspective camera; an orthographic one has a
+        // different ray through every pixel and they are all parallel.
+        let near = unproject(inv, Vec3::new(ndc_x, ndc_y, -1.0))?;
         let far = unproject(inv, Vec3::new(ndc_x, ndc_y, 1.0))?;
-        let dir = far - self.camera.eye;
-        self.hit_filtered(self.camera.eye, dir, images)
+        self.hit_filtered(near, far - near, images)
     }
 }
 
@@ -902,5 +1262,128 @@ fn mesh_face(prim: Prim, a: Vec3, b: Vec3, c: Vec3, axis_z: Vec3) -> HitFace {
         HitFace::Back
     } else {
         HitFace::Edge
+    }
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    /// A room (a floor quad and a box) with a dynamic group of steam: one
+    /// puff tagged on the group, one label under it, and a lamp.
+    fn room() -> Scene {
+        Scene::from_dump(
+            "sg1\n\
+             floor Quad 4x4 r=-1.5708,0,0\n\
+             crate Mesh Box t=0,0.4,0\n\
+             fx Group tag=dynamic\n\
+             puff Quad 1x1 p=fx t=0,1,0 c=ffffff80\n\
+             orb Mesh Sphere p=fx t=1,1,0\n\
+             cam Camera eye=0,2,5 at=0,0.5,0\n\
+             sun Light Dir dir=0,-1,0\n",
+        )
+        .unwrap()
+    }
+
+    fn flatten(scene: &Scene, layer: Layer) -> DrawList {
+        scene
+            .draw_list_layer(
+                &Geometry::new(),
+                &Materials::new(),
+                &mut Fonts::new(),
+                layer,
+            )
+            .unwrap()
+    }
+
+    fn names(list: &DrawList) -> Vec<&str> {
+        let mut out: Vec<&str> = list
+            .quads
+            .iter()
+            .map(|q| q.name.as_str())
+            .chain(list.meshes.iter().map(|m| m.name.as_str()))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn a_tag_makes_a_node_and_its_children_dynamic() {
+        let scene = room();
+        let mut dynamic: Vec<&str> = scene.dynamic_nodes().into_iter().collect();
+        dynamic.sort_unstable();
+        assert_eq!(dynamic, ["fx", "orb", "puff"]);
+        assert!(Scene::from_dump("sg1\na Quad 1x1\n")
+            .unwrap()
+            .dynamic_nodes()
+            .is_empty());
+    }
+
+    #[test]
+    fn layers_partition_the_prims_and_share_the_lights() {
+        let scene = room();
+        let all = flatten(&scene, Layer::All);
+        let still = flatten(&scene, Layer::Static);
+        let moving = flatten(&scene, Layer::Dynamic);
+        assert_eq!(names(&all), ["crate", "floor", "orb", "puff"]);
+        assert_eq!(names(&still), ["crate", "floor"]);
+        assert_eq!(names(&moving), ["orb", "puff"]);
+        assert_eq!(still.lights.len(), 1);
+        assert_eq!(moving.lights.len(), 1);
+        // The whole list is the one it always was.
+        let whole = scene
+            .draw_list_with(&Geometry::new(), &Materials::new(), &mut Fonts::new())
+            .unwrap();
+        assert_eq!(whole.geometry, all.geometry);
+        assert_eq!(whole.dump(), all.dump());
+    }
+
+    /// Posing a dynamic node moves the dynamic list's fingerprint and leaves
+    /// the static one's: what a backend keeps resident is not re-sent.
+    #[test]
+    fn the_static_fingerprint_ignores_dynamic_prims() {
+        let mut scene = room();
+        let still = flatten(&scene, Layer::Static);
+        let moving = flatten(&scene, Layer::Dynamic);
+        let all = flatten(&scene, Layer::All);
+        scene.get_mut("puff").unwrap().xf.t = Vec3::new(0.3, 1.4, 0.1);
+        scene.get_mut("fx").unwrap().xf.r = Vec3::new(0.0, 0.7, 0.0);
+        assert_eq!(flatten(&scene, Layer::Static).geometry, still.geometry);
+        assert_ne!(flatten(&scene, Layer::Dynamic).geometry, moving.geometry);
+        assert_ne!(flatten(&scene, Layer::All).geometry, all.geometry);
+        // A static edit moves the static fingerprint, as before.
+        scene.get_mut("crate").unwrap().xf.t = Vec3::new(0.0, 0.5, 0.0);
+        assert_ne!(flatten(&scene, Layer::Static).geometry, still.geometry);
+    }
+
+    /// Filtering a whole list is the static flatten, fingerprint and all.
+    #[test]
+    fn retaining_a_layer_is_flattening_it() {
+        let scene = room();
+        let mut list = flatten(&scene, Layer::All);
+        list.retain_layer(&scene, Layer::Static);
+        let still = flatten(&scene, Layer::Static);
+        assert_eq!(names(&list), names(&still));
+        assert_eq!(list.geometry, still.geometry);
+    }
+
+    /// A pick over the static and dynamic lists finds the nearer of the two.
+    #[test]
+    fn a_pick_across_lists_takes_the_nearest() {
+        let scene = Scene::from_dump(
+            "sg1\n\
+             wall Quad 4x4\n\
+             fx Group tag=dynamic\n\
+             puff Quad 1x1 p=fx t=0,0,1\n\
+             cam Camera eye=0,0,5 at=0,0,0\n",
+        )
+        .unwrap();
+        let still = flatten(&scene, Layer::Static);
+        let moving = flatten(&scene, Layer::Dynamic);
+        let images = Images::new();
+        let hit = DrawList::hit_ndc_across(&[&still, &moving], 0.0, 0.0, 1.0, &images).unwrap();
+        assert_eq!(hit.name, "puff");
+        let hit = DrawList::hit_ndc_across(&[&still, &moving], 0.5, 0.5, 1.0, &images).unwrap();
+        assert_eq!(hit.name, "wall");
     }
 }

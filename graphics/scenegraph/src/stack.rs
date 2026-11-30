@@ -124,6 +124,7 @@ impl Stack {
                         color: [255, 255, 255, 255],
                         image: Some(layer.image.clone()),
                         image_back: None,
+                        finish: crate::material::Finish::DEFAULT,
                     },
                 )?;
             }

@@ -28,6 +28,8 @@
 //! - a reload ([`reload_page`]), for a transport that cannot reconnect in place;
 //! - how many times the page has come back to the visitor ([`FocusWatch`]);
 //! - the text and image clipboards ([`clipboard_write`], [`clipboard_image_copy`]);
+//! - the device's share sheet, with an image attached ([`share_image`]): on a phone it hands a
+//!   picture to X or Discord ready to post, which a post link cannot carry;
 //! - a fullscreen zone the page answers itself ([`fullscreen_zone`]);
 //! - a link zone for a [`Link`], opened from the tap's own handler ([`link_zone`]).
 //!
@@ -91,8 +93,13 @@ unsafe extern "C" {
     fn platform_clipboard_prepare_image(url: JsObject);
     fn platform_clipboard_copy_image(url: JsObject) -> u32;
     fn platform_clipboard_image_poll(id: u32) -> u32;
+    fn platform_share_files_supported() -> u32;
+    fn platform_touch_primary() -> u32;
+    fn platform_share_image(url: JsObject, name: JsObject, text: JsObject) -> u32;
+    fn platform_share_poll(id: u32) -> u32;
     fn platform_focus_returns() -> u32;
     fn platform_link_zone(x0: f32, y0: f32, x1: f32, y1: f32, kind: u32, url: JsObject);
+    fn platform_key_link(kind: u32, url: JsObject);
 }
 
 /// How many times the page has come back to the visitor: the tab shown again,
@@ -218,6 +225,100 @@ pub fn clipboard_image_poll(_id: u32) -> Option<ImageCopy> {
     None
 }
 
+/// What became of a share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageShare {
+    /// The device's share sheet took it, and the reader sent it somewhere.
+    Shared,
+    /// The reader closed the sheet: a choice, not a failure.
+    Cancelled,
+    /// This browser cannot share this file (desktop Firefox, an older
+    /// browser): copy it instead.
+    Unsupported,
+    /// The image was not in hand to share at once: not a `data:` URL, and not
+    /// warmed with [`clipboard_image_prepare`] and finished. Copy it instead.
+    NotReady,
+    /// The browser refused: no activation left, or the sheet failed.
+    Failed,
+}
+
+/// Whether this browser can share an image through the device's share sheet:
+/// phones, Safari, and Chrome on Windows and ChromeOS can. Cheap; ask it to
+/// decide between offering "share" and "copy". Natively, never.
+#[cfg(target_arch = "wasm32")]
+pub fn share_files_supported() -> bool {
+    unsafe { platform_share_files_supported() == 1 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn share_files_supported() -> bool {
+    false
+}
+
+/// Whether the page's main pointer is a finger (`pointer: coarse`): a phone or
+/// a tablet. Where it is not, a share sheet is a desktop's — Mail, Notes,
+/// Messages, and not X or Discord, which take no shares there — so a page
+/// posting to those may want to offer the sheet only here. Natively, never.
+#[cfg(target_arch = "wasm32")]
+pub fn touch_primary() -> bool {
+    unsafe { platform_touch_primary() == 1 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn touch_primary() -> bool {
+    false
+}
+
+/// Open the device's share sheet with the image at `url` attached, as a file
+/// named `name`, and `text` beside it (some apps drop the text when a file
+/// comes with it). Returns the page's request id, or `None` natively.
+///
+/// Call this in the frame that handles the tap: the browser shares only inside
+/// a tap's activation, and Safari's runs out across a network wait. So the
+/// file is made at once: pass a `data:` URL, which is decoded on the spot, or
+/// a URL warmed with [`clipboard_image_prepare`] whose image has arrived.
+/// Anything else polls as [`ImageShare::NotReady`].
+#[cfg(target_arch = "wasm32")]
+pub fn share_image(url: &str, name: &str, text: &str) -> Option<u32> {
+    Some(unsafe {
+        platform_share_image(
+            JsObject::string(url),
+            JsObject::string(name),
+            JsObject::string(text),
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn share_image(_url: &str, _name: &str, _text: &str) -> Option<u32> {
+    None
+}
+
+/// Whether a share started with [`share_image`] has finished. `None` while
+/// the sheet is open, and natively always.
+#[cfg(target_arch = "wasm32")]
+pub fn share_image_poll(id: u32) -> Option<ImageShare> {
+    share_outcome(unsafe { platform_share_poll(id) })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn share_image_poll(_id: u32) -> Option<ImageShare> {
+    None
+}
+
+/// The page's answer to a share poll: 0 pending, then what became of it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn share_outcome(code: u32) -> Option<ImageShare> {
+    match code {
+        0 => None,
+        1 => Some(ImageShare::Shared),
+        2 => Some(ImageShare::Cancelled),
+        3 => Some(ImageShare::Unsupported),
+        4 => Some(ImageShare::NotReady),
+        _ => Some(ImageShare::Failed),
+    }
+}
+
 /// Whether the page can go fullscreen, and whether it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fullscreen {
@@ -292,6 +393,27 @@ pub fn link_zone(zone: Option<([f32; 4], &Link)>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn link_zone(_zone: Option<([f32; 4], &Link)>) {}
+
+/// The [`Link`] the Enter key opens, while something on screen is picked; `None`
+/// otherwise. Call it every frame, as [`link_zone`]: a stale one would open
+/// from an Enter meant for a text field.
+///
+/// The same rule as a tap: a browser opens a page only from inside a key's own
+/// handler, which a frame loop is not, so `platform.js` listens for Enter
+/// itself. Only a [`Link::Page`] is taken; Enter never follows a wallet link.
+/// Natively nothing happens.
+#[cfg(target_arch = "wasm32")]
+pub fn key_link(link: Option<&Link>) {
+    match link {
+        Some(link) => unsafe {
+            platform_key_link(link.kind_code(), JsObject::string(&link.href()))
+        },
+        None => unsafe { platform_key_link(0, JsObject::string("")) },
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn key_link(_link: Option<&Link>) {}
 
 /// Reload the page: the way back for a game whose connection died while the
 /// phone was locked or the tab was hidden, when its transport cannot
@@ -431,18 +553,18 @@ getrandom::register_custom_getrandom!(webcrypto_getrandom);
 
 /// Plugin handshake for `gl.js` — silences the
 /// `Plugin platform is present in JS bundle, but is not used in the
-/// rust code` warning. JS-side `version: 9`, must match.
+/// rust code` warning. JS-side `version: 10`, must match.
 ///
 /// Bumped 1 → 2 with the `localStorage` calls, 2 → 3 with the page's host
 /// and path, 3 → 4 with fullscreen, 4 → 5 with the clipboard, 5 → 6 with the
-/// focus count, 6 → 7 with link zones, 7 → 8 with the image clipboard, and
-/// 8 → 9 with typed links: a consumer carrying an older `platform.js` then
-/// fails the handshake at instantiate rather than calling a function gl.js
-/// would stub out.
+/// focus count, 6 → 7 with link zones, 7 → 8 with the image clipboard, 8 → 9
+/// with typed links, and 9 → 10 with the share sheet: a consumer carrying an
+/// older `platform.js` then fails the handshake at instantiate rather than
+/// calling a function gl.js would stub out.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 extern "C" fn platform_crate_version() -> u32 {
-    9
+    10
 }
 
 #[cfg(test)]
@@ -456,6 +578,51 @@ mod tests {
         assert!(watch.saw(2), "a tab switch's two events, one return");
         assert!(!watch.saw(2));
         assert!(watch.saw(3));
+    }
+
+    #[test]
+    fn a_share_poll_reads_the_pages_codes() {
+        use super::{ImageShare, share_outcome};
+        assert_eq!(share_outcome(0), None, "pending");
+        assert_eq!(share_outcome(1), Some(ImageShare::Shared));
+        assert_eq!(share_outcome(2), Some(ImageShare::Cancelled));
+        assert_eq!(share_outcome(3), Some(ImageShare::Unsupported));
+        assert_eq!(share_outcome(4), Some(ImageShare::NotReady));
+        assert_eq!(share_outcome(5), Some(ImageShare::Failed));
+        assert_eq!(
+            share_outcome(99),
+            Some(ImageShare::Failed),
+            "unknown is a failure"
+        );
+    }
+
+    #[test]
+    fn natively_there_is_no_share_sheet() {
+        assert!(!super::share_files_supported());
+        assert_eq!(
+            super::share_image("data:image/png;base64,AA==", "x.png", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn the_plugin_and_the_crate_agree_on_the_version() {
+        assert!(
+            super::PLUGIN_JS.contains("version: 10, name: 'platform'"),
+            "platform.js and platform_crate_version move together"
+        );
+        for import in [
+            "platform_share_files_supported",
+            "platform_touch_primary",
+            "platform_key_link",
+            "platform_share_image",
+            "platform_share_poll",
+        ] {
+            assert!(
+                super::PLUGIN_JS.contains(&format!("importObject.env.{import} = {import}")),
+                "{import} is registered"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,36 @@
+[package]
+name = "microversus-missions"
+version.workspace = true
+# Came from augminted-bots (services/microversus-missions) on 2026-11-28, as
+# it was: it keeps the edition it was written for.
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Mission engine: the Ink authoring contract, per-collection content packs, and story validation. Pure: no clock, no RNG source, no storage, no HTTP."
+
+# NOTE: this crate must NEVER depend on a payout path. The mission points
+# economy is closed by construction; a consumer with a rewards crate asserts
+# in its own CI that its missions worker's dependency tree is free of it.
+
+[features]
+default = []
+# Story walking/validation via bladeink. Off by default so a worker can
+# depend on contract+pack types without pulling the Ink runtime into wasm.
+walk = ["dep:bladeink", "dep:serde_json"]
+
+[dependencies]
+microversus-assets = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+toml = "0.8"
+
+# The Ink runtime, in pure Rust: stories are run from their compiled
+# `.ink.json`, so nothing here needs inklecate.
+bladeink = { version = "1.2", optional = true }
+# Validation reads `listDefs` straight out of the compiled story.
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The unit tests that walk a story need the Ink runtime.
+microversus-missions = { path = ".", features = ["walk"] }

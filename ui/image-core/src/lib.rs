@@ -25,11 +25,13 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod marketplace;
 mod picture;
 mod queue;
 mod url;
 
 pub use cache::{Evicted, ImageCache};
+pub use marketplace::{OPENSEA_CDN, marketplace_image_url, marketplace_image_url_here};
 pub use picture::policy_picture_urls;
 pub use queue::{LoadQueue, Outcome, Slot};
 pub use url::{

@@ -258,10 +258,12 @@ pub mod u128_required {
     where
         S: Serializer,
     {
-        if *value > MAX_SAFE_JS_INTEGER {
-            serializer.serialize_str(&value.to_string())
-        } else {
-            serializer.serialize_u128(*value)
+        // Within the safe range the value fits `u64`, and is written as one: identical in
+        // JSON, and MessagePack has no 128-bit integer — rmp-serde writes `serialize_u128`
+        // as a byte array, which the `Value`-based reader below cannot take back.
+        match u64::try_from(*value) {
+            Ok(small) if *value <= MAX_SAFE_JS_INTEGER => serializer.serialize_u64(small),
+            _ => serializer.serialize_str(&value.to_string()),
         }
     }
 
@@ -305,8 +307,11 @@ pub mod u128_option {
         S: Serializer,
     {
         match value {
-            Some(val) if *val > MAX_SAFE_JS_INTEGER => serializer.serialize_str(&val.to_string()),
-            Some(val) => serializer.serialize_u128(*val),
+            // As `u128_required`: a `u64` within the safe range, so MessagePack can carry it.
+            Some(val) => match u64::try_from(*val) {
+                Ok(small) if *val <= MAX_SAFE_JS_INTEGER => serializer.serialize_u64(small),
+                _ => serializer.serialize_str(&val.to_string()),
+            },
             None => serializer.serialize_none(),
         }
     }

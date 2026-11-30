@@ -50,15 +50,13 @@ struct Invariant {
     why: &'static str,
 }
 
-const INVARIANTS: &[Invariant] = &[
-    Invariant {
-        package: "cardano-tx",
-        features: &["--no-default-features"],
-        why: "transaction BUILDING is pure arithmetic over protocol parameters; \
+const INVARIANTS: &[Invariant] = &[Invariant {
+    package: "cardano-tx",
+    features: &["--no-default-features"],
+    why: "transaction BUILDING is pure arithmetic over protocol parameters; \
               a macroquad host takes this crate with no features and must get \
               no HTTP stack with it",
-    },
-];
+}];
 
 /// `cargo tree` for one invariant, as lines.
 fn tree(inv: &Invariant) -> Result<String, String> {

@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::error::Error;
 use crate::geom::Geometry;
 use crate::images::Images;
-use crate::kind::{Kind, KindOf, DEFAULT_FOV};
+use crate::kind::{Kind, KindOf, Projection, DEFAULT_FOV};
 use crate::material::{Materials, Shade, Surface};
 use crate::math::{mat4_ident, mat4_mul, mat4_trs, transform_dir, transform_point, Mat4, Vec3};
 use crate::mesh::LocalVert;
@@ -101,13 +101,18 @@ fn from_imported(
         scene.insert(Node::camera("cam", Vec3::new(0.0, 1.5, 4.0), Vec3::ZERO))?;
         used.push("cam".into());
     } else {
-        for (name, eye, at, up, fov) in cameras {
+        for (name, eye, at, up, projection) in cameras {
             let name = unique_key(&used, &name);
             used.push(name.clone());
             let mut n = Node::camera(&name, eye, at);
-            if let Kind::Camera { up: u, fov: f, .. } = &mut n.kind {
+            if let Kind::Camera {
+                up: u,
+                projection: p,
+                ..
+            } = &mut n.kind
+            {
                 *u = up;
-                *f = fov;
+                *p = projection;
             }
             scene.insert(n)?;
         }
@@ -734,7 +739,7 @@ fn walk(
     mesh_keys: &[Vec<PrimSlot>],
     scene: &mut Scene,
     used: &mut Vec<String>,
-    cameras: &mut Vec<(String, Vec3, Vec3, Vec3, f32)>,
+    cameras: &mut Vec<(String, Vec3, Vec3, Vec3, Projection)>,
 ) -> Result<(), Error> {
     let xf = node_xf(&node);
     let world = mat4_mul(parent_world, mat4_trs(xf.t, xf.r, xf.s));
@@ -762,7 +767,7 @@ fn walk(
         walk(child, child_parent, world, mesh_keys, scene, used, cameras)?;
     }
     if let Some(cam) = node.camera() {
-        if let Some((eye, at, up, fov)) = bake_camera(&cam, world) {
+        if let Some((eye, at, up, projection)) = bake_camera(&cam, world) {
             let cam_name = if camera_only {
                 raw
             } else if cameras.is_empty() {
@@ -770,7 +775,7 @@ fn walk(
             } else {
                 format!("{raw}-cam")
             };
-            cameras.push((cam_name, eye, at, up, fov));
+            cameras.push((cam_name, eye, at, up, projection));
         }
     }
     Ok(())
@@ -920,6 +925,7 @@ fn intern_materials(
                 color,
                 image,
                 image_back: None,
+                finish: crate::material::Finish::DEFAULT,
             },
         )?;
         used.push(key.clone());
@@ -972,9 +978,19 @@ fn quat_xyzw_to_euler(x: f32, y: f32, z: f32, w: f32) -> Vec3 {
     }
 }
 
-fn bake_camera(cam: &gltf::Camera<'_>, world: Mat4) -> Option<(Vec3, Vec3, Vec3, f32)> {
-    let gltf::camera::Projection::Perspective(p) = cam.projection() else {
-        return None;
+fn bake_camera(cam: &gltf::Camera<'_>, world: Mat4) -> Option<(Vec3, Vec3, Vec3, Projection)> {
+    let projection = match cam.projection() {
+        gltf::camera::Projection::Perspective(p) => {
+            let fov = p.yfov();
+            Projection::Perspective {
+                fov: if fov > 1e-4 { fov } else { DEFAULT_FOV },
+            }
+        }
+        // `ymag` is the half-height of the box, the same quantity a
+        // `Projection::Ortho` spans, so the file's own number is the one to keep.
+        gltf::camera::Projection::Orthographic(p) => Projection::Ortho {
+            span: p.ymag().max(1e-4),
+        },
     };
     let eye = transform_point(world, Vec3::ZERO);
     let at = transform_point(world, Vec3::new(0.0, 0.0, -1.0));
@@ -984,9 +1000,7 @@ fn bake_camera(cam: &gltf::Camera<'_>, world: Mat4) -> Option<(Vec3, Vec3, Vec3,
     } else {
         at
     };
-    let fov = p.yfov();
-    let fov = if fov > 1e-4 { fov } else { DEFAULT_FOV };
-    Some((eye, at, up, fov))
+    Some((eye, at, up, projection))
 }
 
 fn unique_key(used: &[String], base: &str) -> String {

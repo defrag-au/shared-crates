@@ -311,7 +311,9 @@ fn cancelled(
     recorded_at: u64,
 ) -> Result<Vec<ChainEvent>, TranslateError> {
     let chain = check_chain(collection, &order.chain)?;
-    let asset = asset_ref(collection, &order.item.nft_id)?;
+    // No item on the cancellation of an order that names none, as a collection offer
+    // does: a collection-scoped fact, still worth keeping for the order it ends.
+    let asset = optional_asset(collection, &order.item)?;
     let occurred_at = parse_timestamp("event_timestamp", &order.event_timestamp)?;
 
     // The message does not say whether it withdrew a listing or a bid, and a later
@@ -332,7 +334,7 @@ fn cancelled(
             occurred_at,
             EventSource::OpenseaStream,
         )
-        .asset(asset)
+        .maybe_asset(asset)
         .tx_maybe(tx(&order.transaction))
         .build(&discriminator, recorded_at),
     ])
@@ -529,7 +531,7 @@ fn account(chain: ChainRef, account: &StreamAccount) -> AccountRef {
 }
 
 /// The chain the message names, checked against the collection being watched.
-fn check_chain(collection: &AssetType, slug: &str) -> Result<ChainRef, TranslateError> {
+pub(crate) fn check_chain(collection: &AssetType, slug: &str) -> Result<ChainRef, TranslateError> {
     let payload = opensea_stream::chain_ref(slug)
         .ok_or_else(|| TranslateError::UnknownChain(slug.to_owned()))?;
     if payload != collection.chain() {
@@ -587,7 +589,7 @@ fn order_ref(order_hash: &str) -> Option<OrderRef> {
 ///
 /// Separate from [`order_ref`] because the absence is a state, not a missing value: a
 /// settlement or a withdrawal can state its fact without naming the order.
-fn order_of(order_hash: &str) -> Order {
+pub(crate) fn order_of(order_hash: &str) -> Order {
     match order_ref(order_hash) {
         Some(reference) => Order::Named(reference),
         None => Order::Unknown,
@@ -598,7 +600,10 @@ fn order_of(order_hash: &str) -> Order {
 ///
 /// Separate from [`order_ref`] because the two cases differ: a settlement may legitimately
 /// arrive without one, a placement or an invalidation may not.
-fn required_order(order_hash: &str, event_type: EventType) -> Result<OrderRef, TranslateError> {
+pub(crate) fn required_order(
+    order_hash: &str,
+    event_type: EventType,
+) -> Result<OrderRef, TranslateError> {
     order_ref(order_hash).ok_or(TranslateError::MissingOrderId(event_type))
 }
 
@@ -609,19 +614,20 @@ fn tx(transaction: &Option<TransactionRef>) -> Option<TxRef> {
 }
 
 fn price(amount: u128, token: &PaymentToken) -> Price {
-    if is_zero_address(&token.address) {
-        Price::native(amount, token.decimals)
+    price_parts(amount, &token.address, &token.symbol, token.decimals)
+}
+
+/// A price from a payment token's parts: the stream and the events API name the same token
+/// in differently shaped payloads, and one rule turns either into a [`Price`].
+pub(crate) fn price_parts(amount: u128, address: &str, symbol: &str, decimals: u8) -> Price {
+    if is_zero_address(address) {
+        Price::native(amount, decimals)
     } else {
-        Price::contract(
-            amount,
-            token.address.clone(),
-            token.symbol.clone(),
-            token.decimals,
-        )
+        Price::contract(amount, address.to_owned(), symbol.to_owned(), decimals)
     }
 }
 
-fn is_zero_address(address: &str) -> bool {
+pub(crate) fn is_zero_address(address: &str) -> bool {
     let digits = address.strip_prefix("0x").unwrap_or(address);
     !digits.is_empty() && digits.bytes().all(|byte| byte == b'0')
 }
@@ -717,7 +723,7 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 impl EventDraft {
     /// Adds the transaction when the message named one.
-    fn tx_maybe(self, tx: Option<TxRef>) -> Self {
+    pub(crate) fn tx_maybe(self, tx: Option<TxRef>) -> Self {
         match tx {
             Some(tx) => self.tx(tx),
             None => self,

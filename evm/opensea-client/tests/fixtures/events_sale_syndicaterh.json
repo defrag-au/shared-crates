@@ -1,0 +1,42 @@
+{
+  "asset_events" : [ {
+    "event_type" : "sale",
+    "event_timestamp" : 1795946805,
+    "transaction" : "0x5a5bae18c0d8098e8f1fb9eb828962b87f6d64c62bf8dd306152d9694a83aaf4",
+    "order_hash" : "0xaa412c1ffd6708af6ee966c933c10359052b21ee3400715cc665a30b6afaaee9",
+    "protocol_address" : "0x0000000000000068f116a894984e2db1123eb395",
+    "chain" : "robinhood",
+    "payment" : {
+      "quantity" : "45500000000000000",
+      "token_address" : "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
+      "decimals" : 18,
+      "symbol" : "WETH"
+    },
+    "closing_date" : 1795946805,
+    "seller" : "0x9651ffeced95a4b56b245f981bbac3223e561eb1",
+    "buyer" : "0x8288cdb5ff03bba28064e385f43f2faab3ffcbe1",
+    "quantity" : 1,
+    "nft" : {
+      "identifier" : "515",
+      "collection" : "syndicaterh",
+      "contract" : "0x88a85ef2c2fc428c2d22446572edf8622d6e4a96",
+      "token_standard" : "erc721",
+      "name" : "Syndicate",
+      "description" : "THE SYSTEM OWNS EVERYTHING. EXCEPT US.",
+      "image_url" : "https://i2c.seadn.io/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/4a1276460690b811e5de27a9ff65c2/ca4a1276460690b811e5de27a9ff65c2.png",
+      "display_image_url" : "https://i2c.seadn.io/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/4a1276460690b811e5de27a9ff65c2/ca4a1276460690b811e5de27a9ff65c2.png",
+      "display_animation_url" : null,
+      "metadata_url" : "https://ipfs2.seadn.io/ipfs/bafkreigjr7jngoz4fhfte5ipzjypwnbagbvrmxyv5hx6zfr7ktokshdnty",
+      "opensea_url" : "https://opensea.io/assets/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/515",
+      "updated_at" : "2026-11-29T12:12:32.177481",
+      "is_disabled" : false,
+      "is_nsfw" : false,
+      "original_image_url" : "ipfs://bafybeicr3b3qvmjz2pgpri4p4yqeftkdcuk76gj3ank4suy3vq3zv7ktuy",
+      "original_animation_url" : null,
+      "traits" : [ ],
+      "estimated_value_usd" : null,
+      "decimals" : null
+    }
+  } ],
+  "next" : "WyIwMWEyMjZjNS03NzA4LTdiMmItODA0Yi0xYjFhZmM1YzNlZmMiXQ"
+}

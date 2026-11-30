@@ -60,6 +60,24 @@ impl Front {
     }
 }
 
+/// How a camera projects the world. Closed: a new projection is engine work.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Projection {
+    /// A vertical field of view in radians; the width follows the viewport.
+    Perspective { fov: f32 },
+    /// Orthographic, with a half-height of `span` and a width that follows the
+    /// viewport. The same quantity as `view-camera`'s `span`, Blender's
+    /// `ortho_scale / 2` and glTF's `ymag`, so a plate and a preview can be
+    /// framed from one number.
+    Ortho { span: f32 },
+}
+
+impl Default for Projection {
+    fn default() -> Self {
+        Projection::Perspective { fov: DEFAULT_FOV }
+    }
+}
+
 /// Closed inventory. A new variant is engine work.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
@@ -76,8 +94,8 @@ pub enum Kind {
         at: Vec3,
         #[serde(default = "up_y")]
         up: Vec3,
-        #[serde(default = "default_fov")]
-        fov: f32,
+        #[serde(default)]
+        projection: Projection,
     },
     Light {
         lamp: Lamp,
@@ -136,12 +154,31 @@ pub enum Prim {
     },
 }
 
-/// Closed light inventory. Position for [`Lamp::Point`] is the node transform.
+/// Closed light inventory. Position for [`Lamp::Point`] and [`Lamp::Spot`] is
+/// the node transform.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Lamp {
-    Dir { dir: Vec3 },
-    Point { range: f32 },
+    Dir {
+        dir: Vec3,
+    },
+    Point {
+        range: f32,
+    },
+    /// A point lamp masked to a cone along `dir`: `cone` is the full angle,
+    /// radians; light falls off over its outer [`SPOT_BLEND`] share.
+    Spot {
+        dir: Vec3,
+        range: f32,
+        cone: f32,
+    },
 }
+
+/// The share of a spot's cone, from its edge inwards, over which its light
+/// fades to nothing. One value for every backend.
+pub const SPOT_BLEND: f32 = 0.25;
+
+/// A spot's cone when the dump gives none, radians.
+pub const DEFAULT_CONE: f32 = std::f32::consts::FRAC_PI_3;
 
 impl Lamp {
     pub fn as_str(self) -> &'static str {
@@ -154,6 +191,7 @@ impl Lamp {
 pub enum LampOf {
     Dir,
     Point,
+    Spot,
 }
 
 impl LampOf {
@@ -161,6 +199,7 @@ impl LampOf {
         match self {
             LampOf::Dir => "Dir",
             LampOf::Point => "Point",
+            LampOf::Spot => "Spot",
         }
     }
 
@@ -168,6 +207,7 @@ impl LampOf {
         match token {
             "Dir" => Ok(LampOf::Dir),
             "Point" => Ok(LampOf::Point),
+            "Spot" => Ok(LampOf::Spot),
             other => Err(crate::error::Error::UnknownLamp(other.to_string())),
         }
     }
@@ -178,6 +218,7 @@ impl From<Lamp> for LampOf {
         match lamp {
             Lamp::Dir { .. } => LampOf::Dir,
             Lamp::Point { .. } => LampOf::Point,
+            Lamp::Spot { .. } => LampOf::Spot,
         }
     }
 }
@@ -216,10 +257,9 @@ pub const DEFAULT_SLAB_DEPTH: f32 = 0.05;
 pub const DEFAULT_SLAB_RADIUS: f32 = 0.12;
 pub const MAX_DIR_LIGHTS: usize = 4;
 pub const MAX_POINT_LIGHTS: usize = 4;
+/// Spot lamps a backend lights with; the rest are ignored, like points.
+pub const MAX_SPOT_LIGHTS: usize = 4;
 
-fn default_fov() -> f32 {
-    DEFAULT_FOV
-}
 fn up_y() -> Vec3 {
     Vec3::Y
 }
@@ -248,7 +288,7 @@ impl Kind {
             eye,
             at,
             up: Vec3::Y,
-            fov: DEFAULT_FOV,
+            projection: Projection::default(),
         }
     }
 
@@ -264,6 +304,18 @@ impl Kind {
         Kind::Light {
             lamp: Lamp::Point {
                 range: DEFAULT_RANGE,
+            },
+            color: white(),
+            intensity: 1.0,
+        }
+    }
+
+    pub fn spot(dir: Vec3, cone: f32) -> Self {
+        Kind::Light {
+            lamp: Lamp::Spot {
+                dir,
+                range: DEFAULT_RANGE,
+                cone,
             },
             color: white(),
             intensity: 1.0,
@@ -312,6 +364,7 @@ impl Kind {
                 color: [255, 255, 255, 255],
                 image: None,
                 image_back: None,
+                finish: crate::material::Finish::DEFAULT,
             }),
         }
     }

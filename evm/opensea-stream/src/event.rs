@@ -80,12 +80,37 @@ pub struct TraitCriterion {
 /// the name, image and traits are collection state, which a consumer that has
 /// synced the collection already holds. Carrying them here would be a second,
 /// lossier copy — and they are 73% of the chain's stream traffic.
+///
+/// The one exception is the image's address, kept as [`ItemImage`]: a page drawing the event
+/// wants a picture now, and has synced nothing. The name and traits stay out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRef {
     /// `{chain}/{contract}/{tokenId}` — the composite id OpenSea uses.
     pub nft_id: String,
     /// The marketplace page for the token.
     pub permalink: String,
+    /// The `metadata` object, read for its image alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<ItemImage>,
+}
+
+impl ItemRef {
+    /// The token's image on OpenSea's CDN, when the frame names one. Often `null` on a
+    /// collection OpenSea has not finished indexing (a fresh mint).
+    pub fn image_url(&self) -> Option<&str> {
+        self.metadata
+            .as_ref()?
+            .image_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+    }
+}
+
+/// An item's `metadata`, of which only the image is kept — see [`ItemRef`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemImage {
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 /// The on-chain transaction behind an event.
@@ -212,8 +237,11 @@ pub struct ItemCancelled {
     /// Whether the order was private.
     #[serde(default)]
     pub is_private: bool,
-    /// What was listed.
-    pub item: ItemRef,
+    /// What was listed, or `null` — observed on the live Robinhood stream (2026-11-29),
+    /// on cancellations of orders that name no single item, as an offer against a
+    /// collection does.
+    #[serde(default)]
+    pub item: Option<ItemRef>,
     /// `null` on a public listing.
     #[serde(default)]
     pub listing_type: Option<String>,
@@ -487,11 +515,17 @@ where
         nft_id: Option<String>,
         #[serde(default)]
         permalink: Option<String>,
+        #[serde(default)]
+        metadata: Option<ItemImage>,
     }
 
     let fields = ItemFields::deserialize(deserializer)?;
     match (fields.nft_id, fields.permalink) {
-        (Some(nft_id), Some(permalink)) => Ok(Some(ItemRef { nft_id, permalink })),
+        (Some(nft_id), Some(permalink)) => Ok(Some(ItemRef {
+            nft_id,
+            permalink,
+            metadata: fields.metadata,
+        })),
         (None, None) => Ok(None),
         _ => Err(serde::de::Error::custom(
             "an item carrying only one of nft_id and permalink",
@@ -667,6 +701,31 @@ pub enum StreamEvent {
 }
 
 impl StreamEvent {
+    /// The image of the token the event is about, when the frame names one: a page's picture
+    /// for it without a metadata sync. `None` for a collection-scoped event, and for an item
+    /// whose image OpenSea has not indexed yet.
+    pub fn image_url(&self) -> Option<&str> {
+        let item = match self {
+            Self::ItemTransferred(event) => Some(&event.item),
+            Self::ItemSold(event) => Some(&event.item),
+            Self::ItemListed(event) => Some(&event.item),
+            Self::ItemReceivedBid(event) => Some(&event.item),
+            Self::ItemCancelled(event) => event.item.as_ref(),
+            Self::OrderInvalidate(event) => event.item.as_ref(),
+            Self::OrderRevalidate(event) => event.item.as_ref(),
+            Self::ItemMetadataUpdated(event) => {
+                return event
+                    .item
+                    .metadata
+                    .image_url
+                    .as_deref()
+                    .filter(|url| !url.is_empty());
+            }
+            Self::CollectionOffer(_) | Self::TraitOffer(_) | Self::Unmodelled(_) => None,
+        };
+        item?.image_url()
+    }
+
     /// Decodes one frame into an event.
     ///
     /// `Ok(None)` means the frame is not an event at all — a join, a leave, a

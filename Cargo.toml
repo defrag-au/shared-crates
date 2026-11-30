@@ -28,6 +28,7 @@ members = [
     "openai-client",
     "perf-probe",
     "pinata",
+    "ipfs-cid",
     "test-utils",
     "tx-grammar",
     "tx-insights",
@@ -135,17 +136,18 @@ jwt-compact = "0.8.0"
 # `wallet-auth`'s primitives. `ed25519-dalek` for CIP-8, `k256`/`sha3` for
 # EIP-191 and BIP-340 Schnorr, `ciborium` for COSE, `blake2` for the Cardano
 # message hash.
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "schnorr"] }
 sha2 = "0.10"
 sha3 = "0.10"
 ciborium = "0.2"
 blake2 = "0.10"
 ulid = "1.1"
-# `wallet-auth`'s `ed25519-dalek`, and the Cardano crates a consumer's graph
-# brings alongside it, reach `getrandom` 0.2 on wasm32. That major wants the
-# `js` feature on the crate itself; enabling it on 0.3's `wasm_js` leaves 0.2
-# still refusing to build. A feature-unification dependency, not a direct call.
+# The Cardano crates a consumer's graph brings alongside `wallet-auth` —
+# pallas 0.32/0.33, still on rand_core 0.6 — reach `getrandom` 0.2 on wasm32.
+# That major wants the `js` feature on the crate itself; enabling it on 0.3's
+# `wasm_js` leaves 0.2 still refusing to build. A feature-unification
+# dependency, not a direct call.
 getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 
 # UI workspace dependencies (from shared-ui)
@@ -250,6 +252,10 @@ wallet-pallas = { path = "ui/wallet-pallas" }
 # game implements, and the wire format. No dependencies, so the same crate runs
 # in a Durable Object, a macroquad client and a native load test.
 arcade-room = { path = "gaming/arcade-room" }
+# Trait matching: what the mission engine (`gaming/microversus-missions`)
+# builds a collection's roles from. Both came from augminted-bots on
+# 2026-11-28.
+microversus-assets = { path = "gaming/microversus-assets" }
 tx_insights = { path = "tx-insights" }
 # The transaction grammar: primitives, derived readings, and the renderer-neutral
 # Cell projection that both the visual and text surfaces draw from. Pure serde +

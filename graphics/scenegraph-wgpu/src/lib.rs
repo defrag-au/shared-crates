@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use scenegraph::{
     DrawList, Error, Fonts, Geometry, Images, Mat4, Materials, RgbaImage, Scene, Shade,
-    SubmitCensus, Vec3, WorldLamp, WorldMesh, MAX_DIR_LIGHTS, MAX_POINT_LIGHTS,
+    SubmitCensus, Vec3, WorldLamp, WorldMesh, MAX_DIR_LIGHTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS,
 };
 use wgpu::util::DeviceExt;
 
@@ -40,15 +40,28 @@ struct GpuPointLight {
     color: [f32; 4],
 }
 
+/// A spot: position and range, the unit direction its cone opens along, its
+/// outer and inner cosines (`scenegraph::draw::spot_cosines`), and colour.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuSpotLight {
+    pos_range: [f32; 4],
+    dir: [f32; 4],
+    cosines: [f32; 4],
+    color: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     dir_count: u32,
     point_count: u32,
-    _pad: [u32; 2],
+    spot_count: u32,
+    _pad: u32,
     dirs: [GpuDirLight; 4],
     points: [GpuPointLight; 4],
+    spots: [GpuSpotLight; 4],
 }
 
 struct Batch {
@@ -931,13 +944,20 @@ fn pack_lights(list: &DrawList, vp: Mat4) -> Uniforms {
         view_proj: vp,
         dir_count: 0,
         point_count: 0,
-        _pad: [0; 2],
+        spot_count: 0,
+        _pad: 0,
         dirs: [GpuDirLight {
             dir: [0.0; 4],
             color: [0.0; 4],
         }; 4],
         points: [GpuPointLight {
             pos_range: [0.0; 4],
+            color: [0.0; 4],
+        }; 4],
+        spots: [GpuSpotLight {
+            pos_range: [0.0; 4],
+            dir: [0.0; 4],
+            cosines: [0.0; 4],
             color: [0.0; 4],
         }; 4],
     };
@@ -967,6 +987,24 @@ fn pack_lights(list: &DrawList, vp: Mat4) -> Uniforms {
                         color: rgb,
                     };
                     u.point_count += 1;
+                }
+            }
+            WorldLamp::Spot {
+                pos,
+                dir,
+                range,
+                cone,
+            } => {
+                let i = u.spot_count as usize;
+                if i < MAX_SPOT_LIGHTS {
+                    let (outer, inner) = scenegraph::spot_cosines(cone);
+                    u.spots[i] = GpuSpotLight {
+                        pos_range: [pos.x, pos.y, pos.z, range],
+                        dir: [dir.x, dir.y, dir.z, 0.0],
+                        cosines: [outer, inner, 0.0, 0.0],
+                        color: rgb,
+                    };
+                    u.spot_count += 1;
                 }
             }
         }
@@ -1313,14 +1351,40 @@ struct PointLight {
     pos_range: vec4<f32>,
     color: vec4<f32>,
 };
+struct SpotLight {
+    pos_range: vec4<f32>,
+    dir: vec4<f32>,
+    cosines: vec4<f32>,
+    color: vec4<f32>,
+};
 struct Uniforms {
     view_proj: mat4x4<f32>,
     dir_count: u32,
     point_count: u32,
-    _pad: vec2<u32>,
+    spot_count: u32,
+    _pad: u32,
     dirs: array<DirLight, 4>,
     points: array<PointLight, 4>,
+    spots: array<SpotLight, 4>,
 };
+
+// A point lamp's contribution, and a spot's: the same `(1 - d/range)²`
+// falloff, the spot masked to its cone with a smoothstep over its soft edge
+// (`scenegraph::WorldLamp::spot_factor`).
+fn spot_light(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    var acc = vec3<f32>(0.0, 0.0, 0.0);
+    for (var i = 0u; i < u.spot_count; i++) {
+        let s = u.spots[i];
+        let to_l = s.pos_range.xyz - world;
+        let dist = length(to_l);
+        let ldir = to_l / max(dist, 1e-4);
+        let att = clamp(1.0 - dist / max(s.pos_range.w, 1e-4), 0.0, 1.0);
+        let c = dot(s.dir.xyz, -ldir);
+        let cone = smoothstep(s.cosines.x, s.cosines.y, c);
+        acc += s.color.rgb * max(dot(n, ldir), 0.0) * att * att * cone;
+    }
+    return acc;
+}
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
@@ -1393,6 +1457,7 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
                 let att = clamp(1.0 - dist / max(p.pos_range.w, 1e-4), 0.0, 1.0);
                 acc += p.color.rgb * max(dot(n, ldir), 0.0) * att * att;
             }
+            acc += spot_light(n, v.world);
             rgb = rgb * acc;
         }
         return vec4<f32>(rgb, v.color.a * fill);
@@ -1419,6 +1484,7 @@ fn fs(v: VsOut) -> @location(0) vec4<f32> {
         let att = clamp(1.0 - dist / max(p.pos_range.w, 1e-4), 0.0, 1.0);
         acc += p.color.rgb * max(dot(n, ldir), 0.0) * att * att;
     }
+    acc += spot_light(n, v.world);
     return vec4<f32>(base.rgb * acc, base.a);
 }
 "#;

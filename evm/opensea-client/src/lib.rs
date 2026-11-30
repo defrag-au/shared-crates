@@ -27,7 +27,7 @@
 //! ## Only observed endpoints are modelled
 //!
 //! The types in [`types`] are copied from captured responses, one fixture per
-//! endpoint per shape. Endpoints not modelled yet — listings, offers, events,
+//! endpoint per shape. Endpoints not modelled yet — offers, events, other listing views,
 //! account NFTs — are reachable through the [`OpenseaClient::get_json`] escape
 //! hatch with your own type, which is how a shape gets added here: capture it,
 //! model it, and add the fixture.
@@ -189,6 +189,63 @@ impl OpenseaClient {
             .get_json(&nft_path(chain.as_str(), address, identifier))
             .await?;
         Ok(response.nft)
+    }
+
+    /// `GET /listings/collection/{slug}/best` — the cheapest live listings, cheapest
+    /// first. `limit` defaults to 10 here; a floor check wants a handful, not a book.
+    pub async fn best_listings(
+        &self,
+        slug: &str,
+        limit: Option<u32>,
+    ) -> Result<BestListings, OpenseaError> {
+        self.get_json(&format!(
+            "/listings/collection/{}/best?limit={}",
+            encode_query_value(slug),
+            limit.unwrap_or(10)
+        ))
+        .await
+    }
+
+    /// `GET /events/collection/{slug}` — one page of events of `kinds`, newest first, after
+    /// `after` (unix seconds) when given; `cursor` is the previous page's `next`.
+    pub async fn collection_events(
+        &self,
+        slug: &str,
+        kinds: &[EventKind],
+        after: Option<u64>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<CollectionEvents, OpenseaError> {
+        let mut path = format!(
+            "/events/collection/{}?limit={}",
+            encode_query_value(slug),
+            limit.unwrap_or(50)
+        );
+        for kind in kinds {
+            path.push_str(&format!("&event_type={}", kind.as_str()));
+        }
+        if let Some(after) = after {
+            path.push_str(&format!("&after={after}"));
+        }
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
+    /// `GET /chain/{chain}/payment_token/{address}` — a currency, with its USD price. The
+    /// chain's native coin is the zero address.
+    pub async fn payment_token(
+        &self,
+        chain: &ChainSlug,
+        address: &str,
+    ) -> Result<PaymentToken, OpenseaError> {
+        self.get_json(&format!(
+            "/chain/{}/payment_token/{}",
+            encode_query_value(chain.as_str()),
+            encode_query_value(address)
+        ))
+        .await
     }
 
     /// The escape hatch: any `/api/v2` path, with your own type, using this

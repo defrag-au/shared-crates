@@ -17,10 +17,16 @@ wasm_safe_serde = { workspace = true }
 # Only behind `opensea`: a Cardano-only consumer must not pay for the feed's protocol
 # types. `opensea-stream` never depends on this crate, so the direction stays one way.
 opensea-stream = { path = "../../evm/opensea-stream", optional = true }
+# Only behind `opensea-events`: the events API's types, for a host that catches up from it.
+# The client brings an HTTP stack, so nothing that only reads envelopes should pay for it.
+opensea-client = { path = "../../evm/opensea-client", optional = true }
 
 [features]
 # The translation from OpenSea's messages into this vocabulary.
 opensea = ["dep:opensea-stream"]
+# The translation from OpenSea's events API — the history the stream has no replay for —
+# into the same envelopes, with the same ids. Builds on `opensea`'s helpers.
+opensea-events = ["opensea", "dep:opensea-client"]
 
 [dev-dependencies]
 # The round-trip and wire-shape tests read the serialised form, and a `ChainEvent`'s

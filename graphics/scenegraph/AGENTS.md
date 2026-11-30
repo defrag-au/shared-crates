@@ -45,7 +45,9 @@ wasm-bindgen. The stock face is [`NOTO_SANS_BOLD`] (OFL,
    address by index. Duplicate insert is an error.
 2. **Kinds are closed.** `Group | Quad | Camera | Light | Mesh | Label`. Mesh
    prims are closed (`Box | Plane | Geom | Slab | Sphere`). Light lamps are
-   closed (`Dir | Point`). Surfaces are closed (`Lambert | Unlit`, default
+   closed (`Dir | Point | Spot`; a spot is a point lamp masked to a cone
+   along `dir`, fading over its outer `SPOT_BLEND` share — one falloff,
+   `WorldLamp::spot_factor`, for every backend). Surfaces are closed (`Lambert | Unlit`, default
    Lambert; Label defaults Unlit). Unknown dump keys/kinds/prims/lamps/shades
    are load errors. Geom verts live in [`Geometry`], not in the dump. Named
    surfaces live in [`Materials`] (`mt1`). Faces live in [`Fonts`] (TTF
@@ -95,7 +97,70 @@ wasm-bindgen. The stock face is [`NOTO_SANS_BOLD`] (OFL,
    100: alpha discard at 0.031, MSDF median with a fixed band — no
    `fwidth` on WebGL1). Lambert is both backends: per-fragment on wgpu,
    CPU per-vertex in `mq::plan`. Custom looks belong to an app backend,
-   not `sg1`.
+   not `sg1`. `scenegraph-mq`'s `Look` is that: `Look::plain` is the
+   renderer above; `Look::rich` adds per-fragment Lambert (`plan_with`,
+   the WGSL model in GLSL), hemisphere ambient, fog, low-lying `haze`
+   (exponential in height above `Haze::floor`, integrated along the view
+   ray; set the floor like the mirror's), a planar mirror, spot
+   `shadows`, sorted translucency, bloom, filmic `tone` (ACES fit,
+   `scenegraph_mq::aces`) and a grade — backend knobs, census unchanged;
+   `Look::plain` has none of them and stays pixel-identical. **Shadows**:
+   each of the first 4 spots draws the static list's opaque, lit, non-label
+   draws into one tile of a 2×2 RGBA8 atlas (distance / range packed into
+   the colour — no depth textures on WebGL1), once per `DrawList::geometry`
+   (which covers the lamps) and tile size; dynamic lists, translucent and
+   unlit draws do not cast. The lit program rebuilds each spot's shadow
+   basis from its direction (`shadow::SpotFrame::fit`'s rule) and filters
+   with 3×3 PCF; `Shadows { size, bias, normal_bias, softness }`. The
+   `submit` dump adds `frame=WxH` and a `shadow spots= casters= tris= size=
+   us=` line (the last drawing's CPU cost). **Tone**: the scene target is
+   RGBA8, so under tone mapping the fragment programs (lit and the look's
+   MSDF) and the clear write `x / (1 + x)` and the bright pass and
+   composite undo it; bloom and pools past white then roll off through the
+   curve. `Tone::exposure` rides on `Grade::exposure`. The window's scene
+   target is sized in pixels (`screen_width × screen_dpi_scale`), not
+   points, and `msaa` is 4× there and in a target. miniquad's GL backend reads `depth_write: false` as no
+   depth test at all, so translucent draws write depth and rely on the
+   far-to-near order (by each node's bounding box).
+   A fragment-lit look draws from **resident** buffers: each plan draw is
+   uploaded once through raw miniquad pipelines, keyed by
+   `DrawList::geometry` (a fingerprint of lights + prims, not the camera,
+   taken at flatten — edit prims in place and call `refingerprint`).
+   `geo=resident uploaded=0` in the `submit` dump is a camera-only frame;
+   `Renderer::batched` restores the per-pass re-upload through macroquad's
+   batch for A/B (on a 244k-vertex room: ~16 ms of draw CPU → ~1 ms,
+   pixel-identical). `scenegraph::Perf` is the shared frame meter (window
+   p50/p95/max, frames over budget, named backend phases).
+   What moves is a **layer**: a node tagged `DYNAMIC` (and its subtree)
+   flattens with `draw_list_layer(.., Layer::Dynamic)`; each layer's
+   fingerprint covers only its own prims (lights go to every layer), so
+   animating it never re-uploads the room. `DrawList::retain_layer` strips
+   dynamic prims from a full list (keeping anything baked into it, e.g.
+   `ao::bake`); `hit_ndc_across` picks across both. `draw_layers_look`
+   draws static resident + dynamic streamed, translucency sorted across
+   both; the `submit` dump adds `uploaded_verts= dynamic= dynamic_verts=`.
+   `ao::bake` darkens mesh vertex tints once per flatten (static layer
+   only); it shades only between existing vertices, so a big flat slab
+   needs a finer mesh to carry contact shadows. Beside the tint it fills
+   `WorldMesh::wear` — per vertex `[occlusion, edge]`: the occlusion it
+   darkened by, and how near a convex crease the vertex is
+   (`AoParams::edge_band`, `edge_angle`; creases are found by position
+   across every occluding mesh, and a vertex is scaled back where its
+   triangles are too coarse to draw a band, so a two-triangle face is not
+   worn all over). The mask is never in a dump; it is in the fingerprint.
+   **Finish and wear** (`Look::sheen`, `Look::wear`, both on in
+   `Look::rich`): a surface's [`Finish`] (`rough=` / `metal=`) reaches the
+   fragment program in the lit flag — `normal.w` is 0 unlit, 1 lit, and
+   past 1 carries roughness and metalness in thirtieths (`lit_code`; a
+   default finish is exactly 1) plus a bit saying the vertex's `uv` is its
+   wear, which only a baked, untextured mesh sets. `Sheen` shapes the
+   highlight per material and has metals mirror a made-up room (the lamps'
+   hue overhead, the ambient ground below — no capture). `Wear` is grime
+   (occlusion, and the foot of what meets `Wear::floor`), bare convex
+   edges, slow tone/sheen variation and low scuffs, all by world position
+   through one 64² repeating noise texture (`Grain`, a fourth sampler;
+   hash noise in the fragment cost 2 ms a frame). The lit program has 63
+   fragment `vec4`s and 4 samplers. `Look::plain` plans none of it.
 9. **Raster is a preview.** Resolution, MSAA, and LOD are backend knobs.
    They must not change `sg1`, `DrawList::dump()`, or `hit`. Gallery
    prints intern 400px IIIF at distance and 1646px when close — same
@@ -130,13 +195,16 @@ sun Light Dir dir=-0.4,-1,-0.5
 ```
 
 - Line 1: `sg1`
-- Then `NAME KIND [WxH | Box|Plane|Geom|Slab|Sphere | Dir|Point] [k=v ...] ["text"]`
+- Then `NAME KIND [WxH | Box|Plane|Geom|Slab|Sphere | Dir|Point|Spot] [k=v ...] ["text"]`
 - Keys: `p` parent, `t` `r` `s` (x,y,z), `m` image key, `g` geom key,
   `c` rgb/rgba hex, `tag` (repeatable), `mb` slab back image, `sh` shade,
   `mat` material key, `font` `size` (Label; `size` is em height in world
-  units), `eye` `at` `up` `fov` `active` (Camera), `dir` `i`
-  `range` (Light), `d` `rad` (Slab depth / corner radius). Default slab
-  depth 0.05, radius 0.12, omitted.
+  units), `eye` `at` `up` `fov` `span` `active` (Camera), `dir` `i`
+  `range` `cone` (Light; `cone` is a Spot's full angle in radians and an
+  error on any other lamp), `d` `rad` (Slab depth / corner radius). Default slab
+  depth 0.05, radius 0.12, omitted. `fov` and `span` are one projection:
+  `fov=` is perspective (radians), `span=` orthographic half-height; both
+  on a camera is an error, neither is the default perspective.
 - Label: `font=key size=em "text"`. Quotes are required; `\"` `\\` `\n`
   inside. Default Unlit (omitted). Glyphs pack into the named face's MSDF
   atlas at flatten (median of RGB at sample; layout dump is unchanged).
@@ -146,9 +214,13 @@ sun Light Dir dir=-0.4,-1,-0.5
   (`fb=` in `Fonts::dump()`). v1 face is NotoSans-Bold (Latin / Greek /
   Cyrillic). CJK and colour emoji are out of v1.
 - Surface: `sh=Unlit|Lambert` (Lambert omitted). `mat=name` resolves through
-  [`Materials`] at flatten; mix with `c`/`m`/`mb`/`sh` is a load error.
-  Inline `c`/`m`/`mb`/`sh` is the one-off path. Missing image keys draw
-  white. Unknown `mat=` is a flatten error.
+  [`Materials`] at flatten; mix with `c`/`m`/`mb`/`sh`/`rough`/`metal` is a
+  load error. Inline `c`/`m`/`mb`/`sh`/`rough`/`metal` is the one-off path.
+  Missing image keys draw white. Unknown `mat=` is a flatten error.
+  `rough=` and `metal=` are the surface's [`Finish`], each 0..1 (outside it
+  is a load error; Quad and Mesh only): data, like the colour — what a
+  backend makes of it is its look. Default 0.6 / 0, omitted. The draw dump
+  writes them on a `quad` / `mesh` line, off their defaults only.
 - `m=` is the front atlas key; `mb=` is the slab back print. A key that
   parses as a Cardano `AssetId` (`policy:hex`) is an **asset print**:
   still a `Mesh Slab` (or Quad), not a new kind. Rest is **1:1** with
@@ -231,7 +303,10 @@ sun Light Dir dir=-0.4,-1,-0.5
   only. The rim is stock (not the print); `mb=` maps to the −Z face.
   Omitted `mb=` is unprinted — the front image is **not** stamped on the
   back (that UV is X-flipped and ghosts through alpha).
-  Euler `r` and `fov` are **radians**. Default fov is π/3.
+  Euler `r` and `fov` are **radians**. Default fov is π/3. `span` is the
+  orthographic half-height — the same number as Blender's
+  `ortho_scale / 2`, glTF's `ymag` and `view-camera`'s `span` — and is
+  always written, because there is no default orthographic size.
 - Identity `t`/`r`, unit `s`, white `c`, `up=0,1,0`, default fov, `i=1`,
   default range, Lambert omitted.
 
@@ -244,8 +319,9 @@ print-b Unlit m=front-b mb=back-b
 ```
 
 - Line 1: `mt1`
-- Then `NAME [Unlit|Lambert] [c=hex] [m=key] [mb=key]`
-- Default Lambert and white omitted. Round-trips.
+- Then `NAME [Unlit|Lambert] [c=hex] [m=key] [mb=key] [rough=0..1] [metal=0..1]`
+- Default Lambert, white and the default finish (`rough=0.6 metal=0`)
+  omitted. Round-trips.
 
 ## Definition of done
 

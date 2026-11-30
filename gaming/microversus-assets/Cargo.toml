@@ -1,0 +1,17 @@
+[package]
+name = "microversus-assets"
+version.workspace = true
+# Came from augminted-bots (services/microversus-assets) on 2026-11-28, as it
+# was: it keeps the edition it was written for.
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "NFT trait matching and power calculation: matchers and conditions over a token's traits, and a configurable power score. Pure serde."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+# The tests read matchers and conditions from JSON; the crate itself does not.
+serde_json = { workspace = true }

@@ -104,6 +104,17 @@ impl Node {
         }
     }
 
+    /// A spot lamp shining along `dir` with a full cone of `cone` radians.
+    pub fn spot(name: impl Into<String>, dir: Vec3, cone: f32) -> Self {
+        Self {
+            name: name.into(),
+            parent: None,
+            tags: Vec::new(),
+            xf: Transform::IDENTITY,
+            kind: Kind::spot(dir, cone),
+        }
+    }
+
     pub fn mesh(name: impl Into<String>, prim: Prim) -> Self {
         Self {
             name: name.into(),
@@ -227,7 +238,7 @@ impl Node {
 
     pub fn range(mut self, r: f32) -> Self {
         if let Kind::Light {
-            lamp: Lamp::Point { range },
+            lamp: Lamp::Point { range } | Lamp::Spot { range, .. },
             ..
         } = &mut self.kind
         {
