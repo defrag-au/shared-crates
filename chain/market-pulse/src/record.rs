@@ -26,6 +26,12 @@ pub const MARKET_BATCH_PATH: &str = "/internal/evm-market-batch";
 /// Where a collection's [`CollectionPulse`] is read: the same, `GET`.
 pub const MARKET_PULSE_PATH: &str = "/internal/evm-market-pulse";
 
+/// Where the socket holder asks for a collection it watches to be tracked: `POST`,
+/// `?collection=<CAIP-19>&name=<display name>`. Idempotent — an already-tracked collection is
+/// left as it is, except that a placeholder label takes the name. Every collection the holder
+/// watches is onboarded, so each has exactly one record and it is the host's.
+pub const MARKET_ONBOARD_PATH: &str = "/internal/evm-market-onboard";
+
 /// One collection's envelopes, as the socket holder forwards them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarketBatch {
@@ -35,7 +41,25 @@ pub struct MarketBatch {
     /// empty is no longer vouched for.
     #[serde(default)]
     pub gaps: Vec<Gap>,
+    /// Present while the holder is following the collection on the stream. A batch that says
+    /// so — sent at least every minute while following, with no envelopes if nothing happened —
+    /// is what keeps the host checking the floor; one that does not, or silence for
+    /// [`FOLLOW_LAPSE_SECS`], lets it stop.
+    #[serde(default)]
+    pub following: Option<Following>,
 }
+
+/// The holder is following the collection on the marketplace stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Following {
+    /// The marketplace's slug for it — what its REST routes (best listings, the events
+    /// history) are addressed by. The holder resolved it; the host has no other way to.
+    pub slug: String,
+}
+
+/// How long after the last [`Following`] batch a host stops treating the collection as
+/// followed, seconds: a few of the holder's minute-apart batches missed.
+pub const FOLLOW_LAPSE_SECS: u64 = 180;
 
 /// What the collection's host did with a [`MarketBatch`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,8 +197,14 @@ mod tests {
                 parties: Vec::new(),
             }))],
             gaps: vec![Gap { from: 1, to: 2 }],
+            following: Some(Following {
+                slug: "syndicaterh".to_string(),
+            }),
         };
         let json = serde_json::to_string(&batch).unwrap();
         assert_eq!(serde_json::from_str::<MarketBatch>(&json).unwrap(), batch);
+        // A batch from before `following` reads as not following.
+        let older: MarketBatch = serde_json::from_str(r#"{"envelopes":[]}"#).unwrap();
+        assert_eq!(older.following, None);
     }
 }

@@ -16,8 +16,11 @@
 //! - [`translate`]: a [`chain_events::ChainEvent`] into a [`PulseEvent`], or the named
 //!   reason it does not belong on a pulse.
 //! - [`token`]: the access token's claims, issuing and verification.
-//! - [`book`]: the host's side — [`PulseBook`] holds the watch set, the feed, the rolling
-//!   windows and the stream floor, and turns each change into the deltas to send.
+//! - [`book`]: the pulse host's side — [`PulseBook`] holds the watch set, the feed, and what
+//!   each collection's record last reported, and turns each change into the deltas to send.
+//! - [`market`]: one collection's record — [`CollectionMarket`] holds the rolling windows, the
+//!   stream floor, the REST check and the floor estimate. Kept by the collection's own host.
+//! - [`record`]: what the pulse and a collection's host send each other.
 //!
 //! # Honesty rules
 //!
@@ -33,18 +36,18 @@
 
 pub mod book;
 pub mod feed;
+pub mod market;
 pub mod record;
 pub mod token;
 pub mod translate;
 pub mod wire;
 
-pub use book::{
-    BookHead, CollectionMarket, CollectionPart, EstimateError, IngestReport, MarketIngest,
-    PulseBook, RestFloor, Watch,
-};
+pub use book::{BookHead, CollectionPart, IngestReport, PulseBook, Watch};
 pub use feed::{Admitted, Change, Feed, FeedLimits, PulseView};
+pub use market::{CollectionMarket, EstimateError, MarketIngest, RestFloor};
 pub use record::{
-    MARKET_BATCH_PATH, MARKET_PULSE_PATH, MarketBatch, MarketBatchReply, SaleRecord, sale_record,
+    FOLLOW_LAPSE_SECS, Following, MARKET_BATCH_PATH, MARKET_ONBOARD_PATH, MARKET_PULSE_PATH,
+    MarketBatch, MarketBatchReply, SaleRecord, sale_record,
 };
 pub use token::{
     Audience, CLAIMS_VERSION, Collections, IssueError, KeyError, KeyRing, MAX_TOKEN_SECS,
