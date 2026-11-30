@@ -104,6 +104,26 @@ impl Scope {
             Collections::Only(allowed) => allowed.contains(collection),
         }
     }
+
+    /// This scope narrowed to what a page `wants`: never wider than the token allows, however
+    /// much the page asks for.
+    pub fn narrowed(&self, wants: &Collections) -> Scope {
+        let collections = match (&self.collections, wants) {
+            (Collections::All, Collections::All) => Collections::All,
+            (Collections::Only(allowed), Collections::All) => Collections::Only(allowed.clone()),
+            (_, Collections::Only(wanted)) => Collections::Only(
+                wanted
+                    .iter()
+                    .filter(|collection| self.admits(collection))
+                    .cloned()
+                    .collect(),
+            ),
+        };
+        Scope {
+            chain: self.chain,
+            collections,
+        }
+    }
 }
 
 /// A token's claims.
@@ -688,6 +708,40 @@ mod tests {
         assert!(origin_matches("localhost:8787", "http://localhost:8787"));
         assert!(origin_matches("127.0.0.1:8787", "http://127.0.0.1:8787"));
         assert!(!origin_matches("localhost:8787", "http://localhost:9999"));
+    }
+
+    #[test]
+    fn a_page_narrows_its_scope_but_never_widens_it() {
+        let syndicate = AssetType::new(
+            chain(),
+            "erc721",
+            "0x88a85ef2c2fc428c2d22446572edf8622d6e4a96",
+        )
+        .unwrap();
+        let initiates = AssetType::new(
+            chain(),
+            "erc721",
+            "0x0d58589536f442da1c192c89232448c23d8b41bb",
+        )
+        .unwrap();
+        let everything = Scope::chain(chain());
+        assert_eq!(everything.narrowed(&Collections::All), everything);
+        let just_syndicate = everything.narrowed(&Collections::Only(vec![syndicate.clone()]));
+        assert!(just_syndicate.admits(&syndicate));
+        assert!(!just_syndicate.admits(&initiates));
+
+        // A token for Syndicate alone: asking for both still gets Syndicate alone.
+        let narrow = Scope {
+            chain: chain(),
+            collections: Collections::Only(vec![syndicate.clone()]),
+        };
+        let asked = narrow.narrowed(&Collections::Only(vec![
+            syndicate.clone(),
+            initiates.clone(),
+        ]));
+        assert!(asked.admits(&syndicate));
+        assert!(!asked.admits(&initiates));
+        assert_eq!(narrow.narrowed(&Collections::All), narrow);
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub fn pulse_event(event: &ChainEvent) -> Result<PulseEvent, Skipped> {
         kind,
         at: event.occurred_at,
         tx: event.tx.as_ref().map(|tx| tx.hash.clone()),
+        // The envelope carries no picture; the book attaches one it was told about.
+        image: None,
     })
 }
 

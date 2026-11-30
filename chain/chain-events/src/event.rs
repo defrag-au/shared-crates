@@ -64,6 +64,10 @@ pub enum EventSource {
     OpenseaStream,
     /// `mitos-marketplace-decode` — a Cardano listing, sale or offer read from the chain.
     MarketplaceDecode,
+    /// OpenSea's events API (`/events/collection/{slug}`): the history the stream does not
+    /// replay. The same facts the stream states, with the same ids, so a catch-up and the
+    /// stream it hands over to merge rather than double.
+    OpenseaEvents,
 }
 
 impl EventSource {
@@ -74,6 +78,7 @@ impl EventSource {
             Self::EvmLogs => "evm_logs",
             Self::OpenseaStream => "opensea_stream",
             Self::MarketplaceDecode => "marketplace_decode",
+            Self::OpenseaEvents => "opensea_events",
         }
     }
 }

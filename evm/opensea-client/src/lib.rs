@@ -206,6 +206,48 @@ impl OpenseaClient {
         .await
     }
 
+    /// `GET /events/collection/{slug}` — one page of events of `kinds`, newest first, after
+    /// `after` (unix seconds) when given; `cursor` is the previous page's `next`.
+    pub async fn collection_events(
+        &self,
+        slug: &str,
+        kinds: &[EventKind],
+        after: Option<u64>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<CollectionEvents, OpenseaError> {
+        let mut path = format!(
+            "/events/collection/{}?limit={}",
+            encode_query_value(slug),
+            limit.unwrap_or(50)
+        );
+        for kind in kinds {
+            path.push_str(&format!("&event_type={}", kind.as_str()));
+        }
+        if let Some(after) = after {
+            path.push_str(&format!("&after={after}"));
+        }
+        if let Some(cursor) = cursor {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
+    /// `GET /chain/{chain}/payment_token/{address}` — a currency, with its USD price. The
+    /// chain's native coin is the zero address.
+    pub async fn payment_token(
+        &self,
+        chain: &ChainSlug,
+        address: &str,
+    ) -> Result<PaymentToken, OpenseaError> {
+        self.get_json(&format!(
+            "/chain/{}/payment_token/{}",
+            encode_query_value(chain.as_str()),
+            encode_query_value(address)
+        ))
+        .await
+    }
+
     /// The escape hatch: any `/api/v2` path, with your own type, using this
     /// client's key, timeouts and error handling.
     ///

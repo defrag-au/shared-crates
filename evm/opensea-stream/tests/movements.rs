@@ -127,3 +127,21 @@ fn the_two_movement_types_are_what_a_capture_subscribes_to() {
         r#"["1","1","collection:stonkbrokers-434284142","phx_join",{"event_types":["item_transferred","item_sold"]}]"#
     );
 }
+
+#[test]
+fn a_movement_names_its_token_s_image_when_opensea_has_one() {
+    let sold = StreamEvent::from_wire(ITEM_SOLD).unwrap().unwrap();
+    assert_eq!(
+        sold.image_url(),
+        Some(
+            "https://i2c.seadn.io/ronin/0x32950db2a7164ae833121501c797d79e7b79d74c/e4e9595df6f9e0f2c409cc8882de7d/f9e4e9595df6f9e0f2c409cc8882de7d.png"
+        )
+    );
+    let moved = StreamEvent::from_wire(ITEM_TRANSFERRED).unwrap().unwrap();
+    assert!(
+        moved
+            .image_url()
+            .unwrap()
+            .starts_with("https://i2c.seadn.io/base/")
+    );
+}

@@ -116,9 +116,9 @@ pub use chain::{ROBINHOOD_SLUG, chain_ref, chain_slug};
 pub use endpoint::endpoint_url;
 pub use event::{
     Account, ChainName, CollectionOffer, CollectionRef, ContractRef, EventEnvelope, EventStamp,
-    ItemCancelled, ItemListed, ItemMetadata, ItemMetadataUpdated, ItemReceivedBid, ItemRef,
-    ItemSold, ItemTransferred, MetadataItem, OrderInvalidate, OrderRevalidate, PaymentToken,
-    StreamEvent, Trait, TraitCriterion, TraitOffer, TransactionRef, UnmodelledEvent,
+    ItemCancelled, ItemImage, ItemListed, ItemMetadata, ItemMetadataUpdated, ItemReceivedBid,
+    ItemRef, ItemSold, ItemTransferred, MetadataItem, OrderInvalidate, OrderRevalidate,
+    PaymentToken, StreamEvent, Trait, TraitCriterion, TraitOffer, TransactionRef, UnmodelledEvent,
 };
 pub use event_type::EventType;
 pub use filter::EventFilter;

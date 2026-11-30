@@ -54,8 +54,8 @@ use serde::{Deserialize, Serialize};
 use crate::feed::{Admitted, Feed, FeedLimits};
 use crate::translate::pulse_event;
 use crate::wire::{
-    CollectionPulse, CollectionStats, Floor, FloorSource, Gap, LastSale, Liveness, PulseDelta,
-    PulseSnapshot,
+    CatchUp, CollectionPulse, CollectionStats, Floor, FloorPoint, FloorSource, FloorTrace, Gap,
+    History, LastSale, Liveness, MAX_HISTORY_POINTS, PulseDelta, PulseSnapshot, SalePoint, UsdRate,
 };
 
 const HOUR_SECS: u64 = 60 * 60;
@@ -113,7 +113,17 @@ pub struct PulseBook {
     collections: Vec<CollectionBook>,
     feed: Feed,
     live: Liveness,
+    /// The USD rates last fetched. Absent from a book written before rates existed.
+    #[serde(default)]
+    rates: Vec<UsdRate>,
+    /// Pictures the host was told about, newest last, for the events it ingests next. Not
+    /// stored: an event keeps its picture in the feed once it has one.
+    #[serde(skip)]
+    images: VecDeque<(TokenRef, String)>,
 }
+
+/// Pictures held for events yet to be ingested.
+const MAX_IMAGES: usize = 500;
 
 impl PulseBook {
     /// An empty book for `chain`, watching nothing.
@@ -123,6 +133,97 @@ impl PulseBook {
             collections: Vec::new(),
             feed: Feed::new(limits),
             live: Liveness::Starting,
+            rates: Vec::new(),
+            images: VecDeque::new(),
+        }
+    }
+
+    /// Tells the book what tokens look like — the marketplace's picture URLs from the raw
+    /// events the envelopes were translated from. The events [`Self::ingest`] builds next carry
+    /// them. A newer URL for a token replaces the older.
+    pub fn note_images(&mut self, images: impl IntoIterator<Item = (TokenRef, String)>) {
+        for (token, url) in images {
+            if url.is_empty() {
+                continue;
+            }
+            self.images.retain(|(held, _)| held != &token);
+            self.images.push_back((token, url));
+        }
+        while self.images.len() > MAX_IMAGES {
+            self.images.pop_front();
+        }
+    }
+
+    fn image_of(&self, token: &TokenRef) -> Option<String> {
+        self.images
+            .iter()
+            .rev()
+            .find(|(held, _)| held == token)
+            .map(|(_, url)| url.clone())
+    }
+
+    /// Every currency the book holds a price in — the chain's native coin always, then each
+    /// contract currency a sale, listing or volume names — so a host knows which rates to fetch.
+    pub fn currencies(&self) -> Vec<Currency> {
+        let mut seen = vec![Currency::Native];
+        let mut note = |currency: &Currency| {
+            if !seen.contains(currency) {
+                seen.push(currency.clone());
+            }
+        };
+        for book in &self.collections {
+            for tick in book.sales.iter().chain(&book.mints) {
+                if let Some(price) = &tick.price {
+                    note(&price.currency);
+                }
+            }
+            for ask in &book.asks {
+                note(&ask.price.currency);
+            }
+        }
+        seen
+    }
+
+    /// Replaces the USD rates. A delta only when they changed.
+    pub fn set_rates(&mut self, rates: Vec<UsdRate>) -> Option<PulseDelta> {
+        (self.rates != rates).then(|| {
+            self.rates = rates.clone();
+            PulseDelta::Rates(rates)
+        })
+    }
+
+    pub fn rates(&self) -> &[UsdRate] {
+        &self.rates
+    }
+
+    /// The book as a host stores it: the parts every collection shares, and each collection
+    /// on its own — so the stored size grows by a row per collection rather than one blob
+    /// growing past a row's limit.
+    pub fn to_parts(&self) -> (BookHead, Vec<CollectionPart>) {
+        (
+            BookHead {
+                chain: self.chain,
+                feed: self.feed.clone(),
+                live: self.live,
+                rates: self.rates.clone(),
+            },
+            self.collections
+                .iter()
+                .cloned()
+                .map(CollectionPart)
+                .collect(),
+        )
+    }
+
+    /// A book from its stored parts, its collections in the order given.
+    pub fn from_parts(head: BookHead, parts: Vec<CollectionPart>) -> Self {
+        Self {
+            chain: head.chain,
+            collections: parts.into_iter().map(|part| part.0).collect(),
+            feed: head.feed,
+            live: head.live,
+            rates: head.rates,
+            images: VecDeque::new(),
         }
     }
 
@@ -200,7 +301,11 @@ impl PulseBook {
                 continue;
             };
             book.observe(event);
-            match pulse_event(event) {
+            let pulse = pulse_event(event).map(|mut pulse| {
+                pulse.image = self.image_of(&pulse.token);
+                pulse
+            });
+            match pulse {
                 Ok(pulse) => match self.feed.push(pulse.clone()) {
                     // The raw event, merged or not: the page runs the same merge.
                     Admitted::Added => {
@@ -251,6 +356,36 @@ impl PulseBook {
         PulseDelta::Gap(gap)
     }
 
+    /// Folds a catch-up's envelopes in, then marks the feed with what it found — after them,
+    /// so newest first the marker heads the history. Returns the deltas to send: the events,
+    /// the stats, then the marker. No marker for a catch-up that found nothing new.
+    pub fn catch_up(
+        &mut self,
+        envelopes: &[ChainEvent],
+        from: u64,
+        now: u64,
+    ) -> (Vec<PulseDelta>, IngestReport) {
+        let (mut deltas, report) = self.ingest(envelopes, now);
+        let sales = deltas
+            .iter()
+            .filter(|delta| {
+                matches!(delta, PulseDelta::Event(event) if matches!(event.kind, crate::PulseKind::Sale { .. }))
+            })
+            .count();
+        let events = report.added + report.merged;
+        if events > 0 {
+            let caught = CatchUp {
+                from,
+                to: now,
+                events,
+                sales: u32::try_from(sales).unwrap_or(u32::MAX),
+            };
+            self.feed.push_caught_up(caught);
+            deltas.push(PulseDelta::CaughtUp(caught));
+        }
+        (deltas, report)
+    }
+
     /// Applies a REST check of `collection`'s floor — see the module docs for why REST
     /// wins. A delta when the collection's stats changed; `None` for a collection the book
     /// does not watch.
@@ -265,13 +400,93 @@ impl PulseBook {
         book.restat(now)
     }
 
+    /// The collections whose floor before the host watched still wants an estimate, and whose
+    /// floor at `now` is established — an estimate has nothing to anchor on without one, so a
+    /// host does not spend the read until it is.
+    pub fn estimates_wanted(&self, now: u64) -> Vec<AssetType> {
+        self.collections
+            .iter()
+            .filter(|book| book.estimate == Estimate::Wanted && book.floor(now) != Floor::Unknown)
+            .map(|book| book.collection.clone())
+            .collect()
+    }
+
+    /// Estimates `collection`'s floor over the stretch before the host recorded one, from the
+    /// marketplace's listing and sale history (`history`: its envelopes, any order), and returns
+    /// the whole floor series to send.
+    ///
+    /// The history is replayed through the same ask rules the stream uses — a listing opens an
+    /// ask, a sale or transfer of the token closes its asks — and the lowest native ask after
+    /// each event is a step. **The history has no cancellations**, so a cancelled listing would
+    /// read as live for ever and drag the estimate low. The floor the host holds now is the
+    /// anchor: an ask the replay still holds at the end that is cheaper than the real floor
+    /// cannot be live, so it is taken as cancelled (when, the history cannot say) and replayed
+    /// out entirely. With an empty book now, every survivor is.
+    ///
+    /// The estimate fills only the stretch before the first observed step, and is marked
+    /// [`FloorTrace::Estimated`]. Done once per collection.
+    pub fn estimate_floor(
+        &mut self,
+        collection: &AssetType,
+        history: &[ChainEvent],
+        now: u64,
+    ) -> Result<PulseDelta, EstimateError> {
+        let book = self.book_mut(collection).ok_or(EstimateError::Unwatched)?;
+        let threshold = match book.floor(now) {
+            Floor::Listed { price, .. } => price.amount,
+            Floor::Empty => u128::MAX,
+            Floor::Unknown => return Err(EstimateError::NoFloorYet),
+        };
+        let mut events: Vec<&ChainEvent> = history
+            .iter()
+            .filter(|event| &event.collection == collection)
+            .collect();
+        events.sort_by_key(|event| event.occurred_at);
+
+        let (_, survivors) = replay(collection, &events, &[]);
+        let phantoms: Vec<String> = survivors
+            .iter()
+            .filter(|ask| ask.is_native() && ask.price.amount < threshold)
+            .map(|ask| ask.order.clone())
+            .collect();
+        let (estimated, _) = replay(collection, &events, &phantoms);
+
+        let observed_from = book
+            .floor_history
+            .iter()
+            .find(|step| step.trace == FloorTrace::Observed)
+            .map_or(now, |step| step.at);
+        let mut merged = History::default();
+        for step in estimated.into_iter().filter(|step| step.at < observed_from) {
+            merged.record_floor(step);
+        }
+        for step in book
+            .floor_history
+            .iter()
+            .filter(|step| step.trace == FloorTrace::Observed)
+        {
+            merged.record_floor(step.clone());
+        }
+        merged.prune(now);
+        book.floor_history = merged.floor;
+        book.estimate = Estimate::Done;
+        Ok(PulseDelta::FloorHistory {
+            collection: collection.clone(),
+            floor: book.floor_history.clone(),
+        })
+    }
+
     /// What a newly connected page is sent.
+    ///
+    /// Backfills are the host's, not the book's: it adds the ones under way.
     pub fn snapshot(&self) -> PulseSnapshot {
         PulseSnapshot {
             chain: self.chain,
             collections: self.collections.iter().map(CollectionBook::pulse).collect(),
             recent: self.feed.to_vec(),
             live: self.live,
+            rates: self.rates.clone(),
+            backfills: Vec::new(),
         }
     }
 
@@ -286,6 +501,63 @@ impl PulseBook {
             .iter_mut()
             .find(|book| &book.collection == collection)
     }
+}
+
+/// Why [`PulseBook::estimate_floor`] did nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstimateError {
+    /// The book does not watch the collection.
+    Unwatched,
+    /// The floor now is not established, so nothing anchors the estimate: try after the
+    /// floor check.
+    NoFloorYet,
+}
+
+impl std::fmt::Display for EstimateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unwatched => "not watched",
+            Self::NoFloorYet => "no floor yet to anchor an estimate",
+        })
+    }
+}
+
+/// Whether a collection's floor before the host watched still wants an estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Estimate {
+    #[default]
+    Wanted,
+    Done,
+}
+
+/// The floor steps `events` (sorted) produce for `collection`, skipping the listings of the
+/// orders in `skip`; and the asks still standing at the end.
+fn replay(
+    collection: &AssetType,
+    events: &[&ChainEvent],
+    skip: &[String],
+) -> (Vec<FloorPoint>, Vec<Ask>) {
+    let mut scratch = CollectionBook::new(Watch {
+        collection: collection.clone(),
+        name: String::new(),
+    });
+    let mut steps = History::default();
+    for event in events {
+        if let EventBody::Market(MarketEvent::Placed {
+            order,
+            side: Side::Ask,
+            ..
+        }) = &event.body
+            && skip.contains(&order.id)
+        {
+            continue;
+        }
+        scratch.observe(event);
+        let price = scratch.floor(event.occurred_at).price().cloned();
+        steps.record_floor(FloorPoint::estimated(event.occurred_at, price));
+    }
+    (steps.floor, scratch.asks)
 }
 
 /// One counted sale or mint.
@@ -330,6 +602,27 @@ enum Emptiness {
     Checked,
 }
 
+/// The parts of a stored book every collection shares: see [`PulseBook::to_parts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookHead {
+    chain: ChainRef,
+    feed: Feed,
+    live: Liveness,
+    #[serde(default)]
+    rates: Vec<UsdRate>,
+}
+
+/// One collection's part of a stored book. Opaque: a host stores and returns it whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionPart(CollectionBook);
+
+impl CollectionPart {
+    /// Which collection — the key a host stores the part under.
+    pub fn collection(&self) -> &AssetType {
+        &self.0.collection
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CollectionBook {
     collection: AssetType,
@@ -342,6 +635,14 @@ struct CollectionBook {
     parked: Vec<Ask>,
     #[serde(default)]
     emptiness: Emptiness,
+    /// Each change of the native floor's price over the last day. Absent from a book written
+    /// before floor history.
+    #[serde(default)]
+    floor_history: Vec<FloorPoint>,
+    /// Whether the stretch before the host watched still wants an estimate. A book written
+    /// before estimates wants one.
+    #[serde(default)]
+    estimate: Estimate,
     /// The stats last sent, so only a change produces a delta.
     published: CollectionStats,
 }
@@ -357,7 +658,31 @@ impl CollectionBook {
             asks: Vec::new(),
             parked: Vec::new(),
             emptiness: Emptiness::Unproven,
+            floor_history: Vec::new(),
+            estimate: Estimate::Wanted,
             published: CollectionStats::default(),
+        }
+    }
+
+    /// The last day as points: the priced sale ticks, and the floor steps.
+    fn history(&self) -> History {
+        let mut sales: Vec<SalePoint> = self
+            .sales
+            .iter()
+            .filter_map(|tick| {
+                Some(SalePoint {
+                    id: tick.id,
+                    at: tick.at,
+                    price: tick.price.clone()?,
+                })
+            })
+            .collect();
+        sales.sort_by_key(|sale| sale.at);
+        let excess = sales.len().saturating_sub(MAX_HISTORY_POINTS);
+        sales.drain(..excess);
+        History {
+            sales,
+            floor: self.floor_history.clone(),
         }
     }
 
@@ -394,6 +719,7 @@ impl CollectionBook {
             collection: self.collection.clone(),
             name: self.name.clone(),
             stats: self.published.clone(),
+            history: self.history(),
         }
     }
 
@@ -529,6 +855,14 @@ impl CollectionBook {
             .iter()
             .filter(|tick| tick.at >= hour_ago)
             .collect();
+        let floor = self.floor(now);
+        let mut steps = History {
+            sales: Vec::new(),
+            floor: std::mem::take(&mut self.floor_history),
+        };
+        steps.record_floor(FloorPoint::observed(now, floor.price().cloned()));
+        steps.prune(now);
+        self.floor_history = steps.floor;
         let stats = CollectionStats {
             sales_1h: count(last_hour.len()),
             sales_24h: count(self.sales.len()),
@@ -536,7 +870,8 @@ impl CollectionBook {
             volume_24h: volume(self.sales.iter()),
             mints_24h: count(self.mints.len()),
             last_sale: self.last_sale.clone(),
-            floor: self.floor(now),
+            floor,
+            floor_since: self.floor_history.last().map(|step| step.at),
         };
         (stats != self.published).then(|| {
             self.published = stats.clone();
@@ -929,6 +1264,37 @@ mod tests {
     }
 
     #[test]
+    fn a_catch_up_lands_its_events_then_a_marker_that_counts_them() {
+        let mut book = book();
+        let (deltas, _) = book.catch_up(
+            &[
+                sold("7", 5, NOW - 600, "0xa"),
+                transferred("7", NOW - 600, "0xa"),
+                transferred("8", NOW - 300, "0xb"),
+            ],
+            NOW - 3_600,
+            NOW,
+        );
+        let caught = CatchUp {
+            from: NOW - 3_600,
+            to: NOW,
+            events: 3,
+            sales: 1,
+        };
+        assert_eq!(deltas.last(), Some(&PulseDelta::CaughtUp(caught)));
+        // Newest first, the marker heads the history it introduces.
+        assert_eq!(
+            book.snapshot().recent.last(),
+            Some(&FeedEntry::CaughtUp(caught))
+        );
+        assert_eq!(stats(&book).sales_24h, 1);
+
+        // A catch-up that finds nothing new leaves no marker.
+        let (deltas, _) = book.catch_up(&[sold("7", 5, NOW - 600, "0xa")], NOW - 60, NOW);
+        assert!(!deltas.iter().any(|d| matches!(d, PulseDelta::CaughtUp(_))));
+    }
+
+    #[test]
     fn liveness_is_a_delta_only_when_it_changes_and_a_gap_lands_in_the_feed() {
         let mut book = book();
         let live = Liveness::Live { last_frame_at: NOW };
@@ -976,6 +1342,157 @@ mod tests {
             price: eth(wei),
             ends_at,
         }
+    }
+
+    fn listed_at(token_id: &str, order: &str, wei: u128, at: u64) -> ChainEvent {
+        envelope(
+            EventBody::Market(MarketEvent::Placed {
+                order: OrderRef::new(order),
+                side: Side::Ask,
+                price: eth(wei),
+                parties: Vec::new(),
+            }),
+            token_id,
+            at,
+            &format!("list-{order}"),
+            order,
+        )
+    }
+
+    #[test]
+    fn the_floor_before_watching_is_estimated_and_anchored_on_the_floor_now() {
+        let mut book = book();
+        // The floor now, from REST: 50.
+        book.check_floor(&syndicate(), rest_listed("3", "c", 50, None), NOW);
+        // Only the collection with a floor to anchor on is offered.
+        assert_eq!(book.estimates_wanted(NOW), [syndicate()]);
+
+        let history = [
+            // Listed at 30 and cancelled at some point: the history cannot say, but it is
+            // cheaper than the floor now and still standing at the end, so it is a phantom.
+            listed_at("1", "a", 30, NOW - 5_000),
+            listed_at("2", "b", 40, NOW - 4_000),
+            sold("2", 40, NOW - 3_000, "0xs"),
+            listed_at("3", "c", 50, NOW - 2_000),
+        ];
+        let delta = book.estimate_floor(&syndicate(), &history, NOW).unwrap();
+        let PulseDelta::FloorHistory { floor, .. } = delta else {
+            panic!("a floor history");
+        };
+        let steps: Vec<(u64, Option<Price>, FloorTrace)> = floor
+            .iter()
+            .map(|step| (step.at, step.price.clone(), step.trace))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (NOW - 4_000, Some(eth(40)), FloorTrace::Estimated),
+                (NOW - 3_000, None, FloorTrace::Estimated),
+                (NOW - 2_000, Some(eth(50)), FloorTrace::Estimated),
+                // The observation takes over, at the same price.
+                (NOW, Some(eth(50)), FloorTrace::Observed),
+            ]
+        );
+        // Once per collection; the snapshot carries it.
+        assert!(book.estimates_wanted(NOW).is_empty());
+        assert_eq!(book.snapshot().collections[0].history.floor, floor);
+        // Nothing anchors a collection whose floor is not known yet.
+        assert_eq!(
+            book.estimate_floor(&initiates(), &[], NOW),
+            Err(EstimateError::NoFloorYet)
+        );
+    }
+
+    #[test]
+    fn an_event_carries_the_picture_the_host_noted_for_its_token() {
+        let mut book = book();
+        book.note_images([
+            (token("1"), "https://i2c.seadn.io/old.png".to_string()),
+            (token("1"), "https://i2c.seadn.io/one.png".to_string()),
+            (token("9"), String::new()),
+        ]);
+        let (deltas, _) = book.ingest(&[sold("1", 30, NOW, "0xa"), sold("2", 20, NOW, "0xb")], NOW);
+        let images: Vec<Option<&str>> = deltas
+            .iter()
+            .filter_map(|delta| match delta {
+                PulseDelta::Event(event) => Some(event.image.as_deref()),
+                _ => None,
+            })
+            .collect();
+        // The newer URL wins; a token nobody pictured has none.
+        assert_eq!(images, [Some("https://i2c.seadn.io/one.png"), None]);
+        // The transfer half arrives without one and merges into the pictured sale.
+        book.ingest(&[transferred("1", NOW, "0xa")], NOW);
+        let FeedEntry::Event(entry) = book.snapshot().recent[0].clone() else {
+            panic!("an event first");
+        };
+        assert_eq!(entry.image.as_deref(), Some("https://i2c.seadn.io/one.png"));
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_day_s_sales_and_floor_steps() {
+        let mut book = book();
+        book.ingest(
+            &[
+                sold("1", 30, NOW - 600, "0xa"),
+                transferred("1", NOW - 600, "0xa"),
+                sold("2", 20, NOW - 1_200, "0xb"),
+            ],
+            NOW - 500,
+        );
+        book.ingest(&[listed("3", "a", 50)], NOW - 400);
+        book.ingest(&[listed("4", "b", 45)], NOW - 300);
+        // Re-stating with nothing new adds no step.
+        book.restat(NOW - 200);
+        // The floor token sells: the next ask is the floor again.
+        book.ingest(&[sold("4", 45, NOW - 100, "0xc")], NOW - 100);
+
+        let pulse = book
+            .snapshot()
+            .collections
+            .into_iter()
+            .find(|pulse| pulse.collection == syndicate())
+            .unwrap();
+        let sales: Vec<(u64, Price)> = pulse
+            .history
+            .sales
+            .iter()
+            .map(|sale| (sale.at, sale.price.clone()))
+            .collect();
+        assert_eq!(
+            sales,
+            [
+                (NOW - 1_200, eth(20)),
+                (NOW - 600, eth(30)),
+                (NOW - 100, eth(45))
+            ]
+        );
+        let steps: Vec<(u64, Option<Price>)> = pulse
+            .history
+            .floor
+            .iter()
+            .map(|step| (step.at, step.price.clone()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                (NOW - 400, Some(eth(50))),
+                (NOW - 300, Some(eth(45))),
+                (NOW - 100, Some(eth(50)))
+            ]
+        );
+        assert_eq!(pulse.stats.floor_since, Some(NOW - 100));
+    }
+
+    #[test]
+    fn floor_steps_older_than_a_day_go_but_the_one_in_force_stays() {
+        let mut book = book();
+        book.ingest(&[listed("1", "a", 50)], NOW);
+        book.ingest(&[listed("2", "b", 40)], NOW + 10);
+        book.restat(NOW + DAY_SECS + 20);
+        let pulse = &book.snapshot().collections[0];
+        assert_eq!(pulse.history.floor.len(), 1);
+        assert_eq!(pulse.history.floor[0].price, Some(eth(40)));
     }
 
     #[test]
@@ -1087,6 +1604,59 @@ mod tests {
         }
         let back: PulseBook = serde_json::from_value(json).unwrap();
         assert_eq!(back, book);
+    }
+
+    #[test]
+    fn the_book_knows_which_currencies_need_a_rate() {
+        let mut book = book();
+        let weth = Price::contract(5, "0xweth", "WETH", 18);
+        let in_weth = envelope(
+            EventBody::Market(MarketEvent::Filled {
+                order: Order::Unknown,
+                side: Side::Ask,
+                price: Some(weth.clone()),
+                parties: Vec::new(),
+            }),
+            "9",
+            NOW,
+            "0xw",
+            "weth",
+        );
+        book.ingest(&[sold("7", 5, NOW, "0xa"), in_weth], NOW);
+        // Native always, and the contract currency a sale named.
+        assert_eq!(book.currencies(), vec![Currency::Native, weth.currency]);
+    }
+
+    #[test]
+    fn rates_are_a_delta_only_when_they_change_and_ride_the_snapshot() {
+        let mut book = book();
+        let rates = vec![UsdRate {
+            currency: Currency::Native,
+            cents: 163_278,
+            at: NOW,
+        }];
+        assert_eq!(
+            book.set_rates(rates.clone()),
+            Some(PulseDelta::Rates(rates.clone()))
+        );
+        assert_eq!(book.set_rates(rates.clone()), None);
+        assert_eq!(book.snapshot().rates, rates);
+    }
+
+    #[test]
+    fn the_book_survives_being_stored_in_parts() {
+        let mut book = book();
+        book.ingest(&[listed("1", "a", 50), sold("7", 5, NOW, "0xtx")], NOW);
+        let (head, parts) = book.to_parts();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].collection(), &syndicate());
+        // Each part on its own, as a host stores them.
+        let head: BookHead = serde_json::from_str(&serde_json::to_string(&head).unwrap()).unwrap();
+        let parts: Vec<CollectionPart> = parts
+            .iter()
+            .map(|part| serde_json::from_str(&serde_json::to_string(part).unwrap()).unwrap())
+            .collect();
+        assert_eq!(PulseBook::from_parts(head, parts), book);
     }
 
     #[test]

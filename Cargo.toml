@@ -28,6 +28,7 @@ members = [
     "openai-client",
     "perf-probe",
     "pinata",
+    "ipfs-cid",
     "test-utils",
     "tx-grammar",
     "tx-insights",

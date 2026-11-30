@@ -9,6 +9,15 @@ pub enum PinataError {
     #[default]
     Unknown,
     Request(HttpError),
+    /// An upload was asked of a client made without a JWT.
+    NoJwt,
+    /// Pinata answered an upload with a non-2xx status; the body says why.
+    Rejected {
+        status: u16,
+        body: String,
+    },
+    /// Pinata's answer was not the shape expected.
+    Decode(String),
 }
 
 impl Error for PinataError {}
@@ -18,6 +27,9 @@ impl fmt::Display for PinataError {
         match self {
             Self::Unknown => write!(f, "Unknown Pinata api error"),
             Self::Request(err) => write!(f, "Pinata request fail: {err:?}"),
+            Self::NoJwt => write!(f, "Pinata upload needs a JWT (PinataApi::with_jwt)"),
+            Self::Rejected { status, body } => write!(f, "Pinata refused ({status}): {body}"),
+            Self::Decode(message) => write!(f, "Pinata answer not understood: {message}"),
         }
     }
 }

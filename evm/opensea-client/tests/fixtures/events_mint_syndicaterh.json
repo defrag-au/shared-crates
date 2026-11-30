@@ -1,0 +1,34 @@
+{
+  "asset_events" : [ {
+    "event_type" : "transfer",
+    "event_timestamp" : 1795802400,
+    "transaction" : "0x9915a36e48f876581aff23194c8e4935d4fe22f90386cc8522f3031f47fb29fa",
+    "chain" : "robinhood",
+    "transfer_type" : "mint",
+    "from_address" : "0x68646e886e3e7855bdd632243eba4038fa622444",
+    "to_address" : "0x68646e886e3e7855bdd632243eba4038fa622444",
+    "nft" : {
+      "identifier" : "1959",
+      "collection" : "syndicaterh",
+      "contract" : "0x88a85ef2c2fc428c2d22446572edf8622d6e4a96",
+      "token_standard" : "erc721",
+      "name" : "Syndicate",
+      "description" : "THE SYSTEM OWNS EVERYTHING. EXCEPT US.",
+      "image_url" : "https://i2c.seadn.io/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/4a1276460690b811e5de27a9ff65c2/ca4a1276460690b811e5de27a9ff65c2.png",
+      "display_image_url" : "https://i2c.seadn.io/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/4a1276460690b811e5de27a9ff65c2/ca4a1276460690b811e5de27a9ff65c2.png",
+      "display_animation_url" : null,
+      "metadata_url" : "https://ipfs2.seadn.io/ipfs/bafkreigjr7jngoz4fhfte5ipzjypwnbagbvrmxyv5hx6zfr7ktokshdnty",
+      "opensea_url" : "https://opensea.io/assets/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/1959",
+      "updated_at" : "2026-11-29T12:12:32.648773",
+      "is_disabled" : false,
+      "is_nsfw" : false,
+      "original_image_url" : "ipfs://bafybeicr3b3qvmjz2pgpri4p4yqeftkdcuk76gj3ank4suy3vq3zv7ktuy",
+      "original_animation_url" : null,
+      "traits" : [ ],
+      "estimated_value_usd" : null,
+      "decimals" : null
+    },
+    "quantity" : 1
+  } ],
+  "next" : "WyIwMWEyMWUyYS0wNTAwLTdmZjMtYTkwYS05NGVmMTRhMDM3NjUiXQ"
+}

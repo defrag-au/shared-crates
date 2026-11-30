@@ -37,7 +37,9 @@ pub mod token;
 pub mod translate;
 pub mod wire;
 
-pub use book::{IngestReport, PulseBook, RestFloor, Watch};
+pub use book::{
+    BookHead, CollectionPart, EstimateError, IngestReport, PulseBook, RestFloor, Watch,
+};
 pub use feed::{Admitted, Change, Feed, FeedLimits, PulseView};
 pub use token::{
     Audience, CLAIMS_VERSION, Collections, IssueError, KeyError, KeyRing, MAX_TOKEN_SECS,
@@ -46,9 +48,11 @@ pub use token::{
 };
 pub use translate::{Skipped, pulse_event};
 pub use wire::{
-    AUTH_TIMEOUT_SECS, CollectionPulse, CollectionStats, FeedEntry, Floor, FloorSource, Gap,
-    INTERNAL_TOKEN_PATH, LastSale, Liveness, PULSE_PATH, PulseAction, PulseClientMessage,
-    PulseDelta, PulseEvent, PulseKind, PulseServerMessage, PulseSnapshot, SITE_TOKEN_PATH,
+    AUTH_TIMEOUT_SECS, Backfill, BackfillState, BackfillWait, BackfillWork, CatchUp,
+    CollectionPulse, CollectionStats, FeedEntry, Floor, FloorPoint, FloorSource, FloorTrace, Gap,
+    HISTORY_SECS, History, INTERNAL_TOKEN_PATH, LastSale, Liveness, MAX_HISTORY_POINTS, PULSE_PATH,
+    PulseAction, PulseClientMessage, PulseDelta, PulseEvent, PulseKind, PulseServerMessage,
+    PulseSnapshot, SITE_TOKEN_PATH, SalePoint, UsdRate, is_native_unit, usd_cents,
 };
 
 // The identities and price the wire is written in, re-exported so a page names them

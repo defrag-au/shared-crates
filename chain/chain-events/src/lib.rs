@@ -60,6 +60,10 @@ pub mod market;
 /// The translation from OpenSea's messages into this vocabulary.
 #[cfg(feature = "opensea")]
 pub mod opensea;
+/// The translation from OpenSea's events API — the history the stream does not replay — into
+/// the same envelopes, with the same ids.
+#[cfg(feature = "opensea-events")]
+pub mod opensea_events;
 
 pub use asset::{
     AssetEvent, AssetKind, CIP68_DATUM_V1, HashAlgo, IMAGE_METADATA_V1, ImageMetadataV1,
@@ -75,6 +79,8 @@ pub use market::{
 };
 #[cfg(feature = "opensea")]
 pub use opensea::{TranslateError, from_opensea};
+#[cfg(feature = "opensea-events")]
+pub use opensea_events::from_opensea_event;
 
 // The identity types, re-exported so a consumer names an asset or a chain without
 // also taking `chains` as a dependency of its own. `AssetRefError` comes with them because

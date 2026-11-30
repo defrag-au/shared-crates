@@ -1,0 +1,9 @@
+[package]
+name = "ipfs-cid"
+version = "0.1.0"
+edition.workspace = true
+description = "The CID `ipfs add` gives a file, computed from its bytes alone — no node, no I/O"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+sha2 = { workspace = true }

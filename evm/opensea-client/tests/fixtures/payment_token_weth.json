@@ -1,0 +1,10 @@
+{
+  "symbol" : "WETH",
+  "address" : "0x0bd7d308f8e1639fab988df18a8011f41eacad73",
+  "chain" : "robinhood",
+  "image" : "https://raw2.seadn.io/currency_logos/WETH.svg",
+  "name" : "Wrapped Ethereum",
+  "decimals" : 18,
+  "ethPrice" : "1.0",
+  "usdPrice" : "1633.81"
+}

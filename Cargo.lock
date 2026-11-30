@@ -902,6 +902,7 @@ name = "chain-events"
 version = "0.1.0"
 dependencies = [
  "chains",
+ "opensea-client",
  "opensea-stream",
  "serde",
  "serde_json",
@@ -3477,6 +3478,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b3ea6ff95e175473f8ffe6a7eb7c00d054240321b84c57051175fe3c1e075e"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "ipfs-cid"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.10.9",
 ]
 
 [[package]]

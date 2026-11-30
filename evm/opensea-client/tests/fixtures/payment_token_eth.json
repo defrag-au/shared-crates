@@ -1,0 +1,10 @@
+{
+  "symbol" : "ETH",
+  "address" : "0x0000000000000000000000000000000000000000",
+  "chain" : "robinhood",
+  "image" : "https://raw2.seadn.io/currency_logos/ETH.svg",
+  "name" : "Ethereum",
+  "decimals" : 18,
+  "ethPrice" : "1.0",
+  "usdPrice" : "1632.78"
+}

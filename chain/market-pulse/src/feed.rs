@@ -28,7 +28,8 @@ use chain_events::{AssetType, ChainRef, EventId};
 use serde::{Deserialize, Serialize};
 
 use crate::wire::{
-    CollectionPulse, FeedEntry, Gap, Liveness, PulseDelta, PulseEvent, PulseKind, PulseSnapshot,
+    Backfill, BackfillState, CatchUp, CollectionPulse, FeedEntry, FloorPoint, Gap, Liveness,
+    PulseDelta, PulseEvent, PulseKind, PulseSnapshot, SalePoint, UsdRate,
 };
 
 /// How much of the feed is kept.
@@ -89,6 +90,7 @@ impl Feed {
                     feed.push(event);
                 }
                 FeedEntry::Gap(gap) => feed.push_gap(gap),
+                FeedEntry::CaughtUp(caught) => feed.push_caught_up(caught),
             }
         }
         feed
@@ -104,6 +106,10 @@ impl Feed {
             && let Some(kind) = merge(&existing.kind, &event.kind)
         {
             existing.kind = kind;
+            // Either half may be the one that named the picture.
+            if existing.image.is_none() {
+                existing.image = event.image;
+            }
             return Admitted::Merged { into: existing.id };
         }
         let collection = event.collection.clone();
@@ -114,7 +120,16 @@ impl Feed {
 
     /// Records that the host was not hearing the stream for a while.
     pub fn push_gap(&mut self, gap: Gap) {
-        self.entries.push_back(FeedEntry::Gap(gap));
+        self.push_marker(FeedEntry::Gap(gap));
+    }
+
+    /// Records a catch-up, after the events it found.
+    pub fn push_caught_up(&mut self, caught: CatchUp) {
+        self.push_marker(FeedEntry::CaughtUp(caught));
+    }
+
+    fn push_marker(&mut self, marker: FeedEntry) {
+        self.entries.push_back(marker);
         while self.entries.len() > self.limits.total {
             self.entries.pop_front();
         }
@@ -124,7 +139,7 @@ impl Feed {
     pub fn forget(&mut self, collection: &AssetType) {
         self.entries.retain(|entry| match entry {
             FeedEntry::Event(event) => &event.collection != collection,
-            FeedEntry::Gap(_) => true,
+            FeedEntry::Gap(_) | FeedEntry::CaughtUp(_) => true,
         });
     }
 
@@ -207,11 +222,20 @@ pub enum Change {
     Stats(AssetType),
     Liveness,
     Gap,
+    /// A catch-up's marker joined the feed.
+    CaughtUp,
     Watched(AssetType),
     Unwatched(AssetType),
     /// Stats for a collection the page was never told about. Ignored; a resync's
     /// snapshot will carry it.
     UnknownCollection(AssetType),
+    /// The USD rates changed: every price shown in dollars may read differently.
+    Rates,
+    /// A collection's floor series was replaced: an estimate of the stretch before the host
+    /// was watching arrived.
+    FloorHistory(AssetType),
+    /// A collection's background backfill started, is waiting, or finished.
+    Backfill(AssetType),
 }
 
 /// The pulse as a page holds it: a snapshot with every delta since folded in.
@@ -221,6 +245,9 @@ pub struct PulseView {
     collections: Vec<CollectionPulse>,
     feed: Feed,
     live: Liveness,
+    rates: Vec<UsdRate>,
+    /// Backfills under way or waiting, at most one per collection and kind of work.
+    backfills: Vec<Backfill>,
 }
 
 impl PulseView {
@@ -231,6 +258,8 @@ impl PulseView {
             collections: Vec::new(),
             feed: Feed::new(limits),
             live: Liveness::Starting,
+            rates: Vec::new(),
+            backfills: Vec::new(),
         }
     }
 
@@ -240,12 +269,44 @@ impl PulseView {
         self.collections = snapshot.collections;
         self.feed = Feed::from_entries(snapshot.recent, self.feed.limits);
         self.live = snapshot.live;
+        self.rates = snapshot.rates;
+        self.backfills = snapshot.backfills;
+        self.backfills
+            .retain(|backfill| backfill.state != BackfillState::Finished);
+    }
+
+    /// The backfill under way or waiting for `collection`, if any.
+    pub fn backfill(&self, collection: &AssetType) -> Option<&Backfill> {
+        self.backfills
+            .iter()
+            .find(|backfill| &backfill.collection == collection)
     }
 
     /// Folds one delta in.
     pub fn apply(&mut self, delta: PulseDelta) -> Change {
         match delta {
-            PulseDelta::Event(event) => Change::Event(self.feed.push(event)),
+            PulseDelta::Event(event) => {
+                let point = match &event.kind {
+                    PulseKind::Sale { price: Some(price) } => Some(SalePoint {
+                        id: event.id,
+                        at: event.at,
+                        price: price.clone(),
+                    }),
+                    _ => None,
+                };
+                let collection = event.collection.clone();
+                let admitted = self.feed.push(event);
+                if admitted != Admitted::Duplicate
+                    && let Some(point) = point
+                    && let Some(watched) = self
+                        .collections
+                        .iter_mut()
+                        .find(|watched| watched.collection == collection)
+                {
+                    watched.history.record_sale(point);
+                }
+                Change::Event(admitted)
+            }
             PulseDelta::Stats { collection, stats } => {
                 match self
                     .collections
@@ -253,6 +314,12 @@ impl PulseView {
                     .find(|watched| watched.collection == collection)
                 {
                     Some(watched) => {
+                        if let Some(at) = stats.floor_since {
+                            watched.history.record_floor(FloorPoint::observed(
+                                at,
+                                stats.floor.price().cloned(),
+                            ));
+                        }
                         watched.stats = stats;
                         Change::Stats(collection)
                     }
@@ -266,6 +333,10 @@ impl PulseView {
             PulseDelta::Gap(gap) => {
                 self.feed.push_gap(gap);
                 Change::Gap
+            }
+            PulseDelta::CaughtUp(caught) => {
+                self.feed.push_caught_up(caught);
+                Change::CaughtUp
             }
             PulseDelta::Watched(pulse) => {
                 let collection = pulse.collection.clone();
@@ -283,9 +354,51 @@ impl PulseView {
                 self.collections
                     .retain(|watched| watched.collection != collection);
                 self.feed.forget(&collection);
+                self.backfills
+                    .retain(|backfill| backfill.collection != collection);
                 Change::Unwatched(collection)
             }
+            PulseDelta::Rates(rates) => {
+                self.rates = rates;
+                Change::Rates
+            }
+            PulseDelta::FloorHistory { collection, floor } => {
+                match self
+                    .collections
+                    .iter_mut()
+                    .find(|watched| watched.collection == collection)
+                {
+                    Some(watched) => {
+                        watched.history.floor = floor;
+                        Change::FloorHistory(collection)
+                    }
+                    None => Change::UnknownCollection(collection),
+                }
+            }
+            PulseDelta::Backfill(backfill) => {
+                let collection = backfill.collection.clone();
+                self.backfills.retain(|held| {
+                    !(held.collection == backfill.collection && held.work == backfill.work)
+                });
+                if backfill.state != BackfillState::Finished {
+                    self.backfills.push(backfill);
+                }
+                Change::Backfill(collection)
+            }
         }
+    }
+
+    /// Moves every collection's [`History`](crate::History) window to `now` (unix seconds).
+    /// A page calls it as time passes — once a second is plenty.
+    pub fn prune(&mut self, now: u64) {
+        for watched in &mut self.collections {
+            watched.history.prune(now);
+        }
+    }
+
+    /// The USD rates in hand, for [`crate::usd_cents`].
+    pub fn rates(&self) -> &[UsdRate] {
+        &self.rates
     }
 
     /// The chain, once a snapshot has arrived.
@@ -359,6 +472,7 @@ mod tests {
             kind,
             at: 1_790_000_000 + n as u64,
             tx: tx.map(str::to_string),
+            image: None,
         }
     }
 
@@ -372,7 +486,7 @@ mod tests {
         feed.entries()
             .filter_map(|entry| match entry {
                 FeedEntry::Event(event) => Some(event),
-                FeedEntry::Gap(_) => None,
+                FeedEntry::Gap(_) | FeedEntry::CaughtUp(_) => None,
             })
             .collect()
     }
@@ -506,6 +620,7 @@ mod tests {
             collection,
             name: name.to_string(),
             stats: CollectionStats::default(),
+            history: crate::History::default(),
         }
     }
 
@@ -529,7 +644,67 @@ mod tests {
             live: Liveness::Live {
                 last_frame_at: 1_790_000_100,
             },
+            rates: Vec::new(),
+            backfills: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_backfill_is_shown_while_it_runs_or_waits_and_gone_when_it_finishes() {
+        use crate::{BackfillWait, BackfillWork};
+        let mut view = PulseView::new(FeedLimits::default());
+        view.apply_snapshot(snapshot());
+        let backfill = |state| Backfill {
+            collection: syndicate(),
+            work: BackfillWork::FloorEstimate,
+            state,
+        };
+        assert_eq!(
+            view.apply(PulseDelta::Backfill(backfill(BackfillState::Running {
+                started_at: 1
+            }))),
+            Change::Backfill(syndicate())
+        );
+        assert_eq!(
+            view.backfill(&syndicate()).map(|held| held.state),
+            Some(BackfillState::Running { started_at: 1 })
+        );
+        // A later state replaces the earlier one.
+        view.apply(PulseDelta::Backfill(backfill(BackfillState::Waiting {
+            until: 9,
+            reason: BackfillWait::NoFloorYet,
+        })));
+        assert!(matches!(
+            view.backfill(&syndicate()).map(|held| held.state),
+            Some(BackfillState::Waiting { .. })
+        ));
+        view.apply(PulseDelta::Backfill(backfill(BackfillState::Finished)));
+        assert_eq!(view.backfill(&syndicate()), None);
+        assert_eq!(view.backfill(&initiates()), None);
+    }
+
+    #[test]
+    fn rates_arrive_with_the_snapshot_and_are_replaced_by_a_delta() {
+        let mut view = PulseView::new(FeedLimits::default());
+        let mut snap = snapshot();
+        let eth = UsdRate {
+            currency: chain_events::Currency::Native,
+            cents: 163_278,
+            at: 1,
+        };
+        snap.rates = vec![eth.clone()];
+        view.apply_snapshot(snap);
+        assert_eq!(view.rates(), [eth]);
+        let newer = UsdRate {
+            currency: chain_events::Currency::Native,
+            cents: 170_000,
+            at: 2,
+        };
+        assert_eq!(
+            view.apply(PulseDelta::Rates(vec![newer.clone()])),
+            Change::Rates
+        );
+        assert_eq!(view.rates(), [newer]);
     }
 
     #[test]
@@ -544,6 +719,7 @@ mod tests {
                     host.push(event);
                 }
                 FeedEntry::Gap(gap) => host.push_gap(gap),
+                FeedEntry::CaughtUp(caught) => host.push_caught_up(caught),
             }
         }
         view.apply_snapshot(snap);
@@ -590,6 +766,57 @@ mod tests {
             }
         }
         assert_eq!(view.feed().to_vec(), before);
+    }
+
+    #[test]
+    fn a_page_extends_the_history_from_the_deltas_it_already_gets() {
+        let mut view = PulseView::new(FeedLimits::default());
+        view.apply_snapshot(snapshot());
+        let history = |view: &PulseView| view.collection(&syndicate()).unwrap().history.clone();
+
+        // A priced sale becomes a point; the same sale again, or a transfer, does not.
+        let sold = event(2, syndicate(), "7", sale(5), Some("0xtx"));
+        view.apply(PulseDelta::Event(sold.clone()));
+        view.apply(PulseDelta::Event(sold));
+        view.apply(PulseDelta::Event(event(
+            4,
+            syndicate(),
+            "8",
+            PulseKind::Transfer,
+            Some("0xother"),
+        )));
+        let sales = history(&view).sales;
+        assert_eq!(sales.len(), 1);
+        assert_eq!(sales[0].price, Price::native(5, 18));
+        assert_eq!(sales[0].at, 1_790_000_002);
+
+        // A stats delta whose floor moved adds a step at `floor_since`; one that did not, none.
+        let listed = |wei: u128, since: u64| CollectionStats {
+            floor: Floor::Listed {
+                price: Price::native(wei, 18),
+                token: TokenRef::new(syndicate(), Some("7")).unwrap(),
+                source: crate::FloorSource::Stream,
+            },
+            floor_since: Some(since),
+            ..CollectionStats::default()
+        };
+        for stats in [listed(50, 100), listed(50, 100), listed(40, 200)] {
+            view.apply(PulseDelta::Stats {
+                collection: syndicate(),
+                stats,
+            });
+        }
+        let floor = history(&view).floor;
+        assert_eq!(floor.len(), 2);
+        assert_eq!(floor[1].at, 200);
+        assert_eq!(floor[1].price, Some(Price::native(40, 18)));
+
+        // A day on, the sale has left the window; the floor in force when it opened stays.
+        view.prune(1_790_000_002 + crate::HISTORY_SECS + 1);
+        let pruned = history(&view);
+        assert!(pruned.sales.is_empty());
+        assert_eq!(pruned.floor.len(), 1);
+        assert_eq!(pruned.floor[0].price, Some(Price::native(40, 18)));
     }
 
     #[test]

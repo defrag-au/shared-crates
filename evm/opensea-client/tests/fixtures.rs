@@ -11,8 +11,9 @@
 //! `tests/live.rs`, behind the `live` feature.
 
 use opensea_client::{
-    BestListings, ChainInfo, ChainSlug, CollectionDetails, CollectionPage, CollectionStats,
-    Contract, NftPage, NftResponse, OpenseaClient,
+    AssetEvent, BestListings, ChainInfo, ChainSlug, CollectionDetails, CollectionEvents,
+    CollectionPage, CollectionStats, Contract, NftPage, NftResponse, OpenseaClient, OrderType,
+    PaymentToken, TransferType,
 };
 
 const CHAINS: &str = include_str!("fixtures/chains.json");
@@ -26,6 +27,14 @@ const CONTRACT: &str = include_str!("fixtures/contract_stonkbrokers.json");
 const NFTS_PAGE: &str = include_str!("fixtures/contract_stonkbrokers_nfts_page.json");
 /// Captured 2026-11-29, `?limit=3`.
 const BEST_LISTINGS: &str = include_str!("fixtures/best_listings_syndicaterh.json");
+/// Captured 2026-11-29: `?event_type=sale&limit=1`, `?event_type=mint&limit=1`, and
+/// `?event_type=sale&event_type=transfer&event_type=listing&after=…&limit=6`.
+const EVENTS_SALE: &str = include_str!("fixtures/events_sale_syndicaterh.json");
+const EVENTS_MINT: &str = include_str!("fixtures/events_mint_syndicaterh.json");
+const EVENTS_MIXED: &str = include_str!("fixtures/events_mixed_syndicaterh.json");
+/// Captured 2026-11-29: Robinhood Chain's ETH (the zero address) and WETH.
+const PAYMENT_ETH: &str = include_str!("fixtures/payment_token_eth.json");
+const PAYMENT_WETH: &str = include_str!("fixtures/payment_token_weth.json");
 
 /// `/collections?chain=…` returns the bare array inside a named envelope, and
 /// `chains()` is the only method that unwraps one; the rest are one-to-one with
@@ -344,6 +353,117 @@ fn best_listings_parse_cheapest_first_with_token_price_and_end() {
         prices.windows(2).all(|pair| pair[0] <= pair[1]),
         "{prices:?}"
     );
+}
+
+#[test]
+fn a_sale_event_parses_with_its_order_price_and_parties() {
+    let page: CollectionEvents = serde_json::from_str(EVENTS_SALE).unwrap();
+    let [AssetEvent::Sale(sale)] = page.asset_events.as_slice() else {
+        panic!("one sale: {:?}", page.asset_events);
+    };
+    assert_eq!(sale.event_timestamp, 1_795_946_805);
+    assert_eq!(
+        sale.transaction.as_deref(),
+        Some("0x5a5bae18c0d8098e8f1fb9eb828962b87f6d64c62bf8dd306152d9694a83aaf4")
+    );
+    assert_eq!(
+        sale.order_hash,
+        "0xaa412c1ffd6708af6ee966c933c10359052b21ee3400715cc665a30b6afaaee9"
+    );
+    assert_eq!(sale.payment.quantity, 45_500_000_000_000_000);
+    assert_eq!(sale.payment.symbol, "WETH");
+    assert_eq!(sale.seller, "0x9651ffeced95a4b56b245f981bbac3223e561eb1");
+    assert_eq!(sale.buyer, "0x8288cdb5ff03bba28064e385f43f2faab3ffcbe1");
+    assert_eq!(sale.nft.identifier, "515");
+    assert_eq!(
+        sale.nft.image(),
+        Some(
+            "https://i2c.seadn.io/robinhood/0x88a85ef2c2fc428c2d22446572edf8622d6e4a96/4a1276460690b811e5de27a9ff65c2/ca4a1276460690b811e5de27a9ff65c2.png"
+        )
+    );
+    assert!(page.next.is_some());
+}
+
+#[test]
+fn a_mint_is_a_transfer_from_the_minter_not_the_zero_address() {
+    let page: CollectionEvents = serde_json::from_str(EVENTS_MINT).unwrap();
+    let [AssetEvent::Transfer(mint)] = page.asset_events.as_slice() else {
+        panic!("one transfer: {:?}", page.asset_events);
+    };
+    assert_eq!(mint.transfer_type, TransferType::Mint);
+    // Observed: the minter on both sides. A translator must not read this as a movement.
+    assert_eq!(mint.from_address, mint.to_address);
+    assert_eq!(mint.nft.identifier, "1959");
+}
+
+#[test]
+fn a_mixed_page_reads_listings_and_transfers_in_order() {
+    let page: CollectionEvents = serde_json::from_str(EVENTS_MIXED).unwrap();
+    let kinds: Vec<&str> = page
+        .asset_events
+        .iter()
+        .map(|event| match event {
+            AssetEvent::Sale(_) => "sale",
+            AssetEvent::Transfer(_) => "transfer",
+            AssetEvent::Order(order) if order.order_type == OrderType::Listing => "listing",
+            AssetEvent::Order(_) => "offer",
+            AssetEvent::Other => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "listing", "listing", "listing", "transfer", "listing", "listing"
+        ]
+    );
+    let AssetEvent::Order(listing) = &page.asset_events[0] else {
+        panic!();
+    };
+    assert_eq!(listing.payment.quantity, 52_780_000_000_000_000);
+    assert_eq!(listing.expiration_date, Some(1_803_730_248));
+    assert_eq!(listing.asset.as_ref().unwrap().identifier, "1839");
+    assert_eq!(listing.maker, "0xc9866f2134db07f4f827dd73811e8bcd7cad5e49");
+    // Newest first.
+    let times: Vec<u64> = page
+        .asset_events
+        .iter()
+        .filter_map(|event| match event {
+            AssetEvent::Order(order) => Some(order.event_timestamp),
+            AssetEvent::Transfer(transfer) => Some(transfer.event_timestamp),
+            _ => None,
+        })
+        .collect();
+    assert!(times.windows(2).all(|pair| pair[0] >= pair[1]), "{times:?}");
+}
+
+#[test]
+fn an_event_type_this_crate_does_not_model_is_kept_not_fatal() {
+    let page: CollectionEvents = serde_json::from_str(
+        r#"{"asset_events":[{"event_type":"trait_offer","whatever":1}],"next":null}"#,
+    )
+    .unwrap();
+    assert_eq!(page.asset_events, vec![AssetEvent::Other]);
+}
+
+#[test]
+fn a_payment_token_reads_its_usd_price_in_cents() {
+    let eth: PaymentToken = serde_json::from_str(PAYMENT_ETH).unwrap();
+    let weth: PaymentToken = serde_json::from_str(PAYMENT_WETH).unwrap();
+    assert_eq!(eth.symbol, "ETH");
+    assert_eq!(eth.address, "0x0000000000000000000000000000000000000000");
+    assert_eq!(eth.usd_cents(), Some(163_278));
+    assert_eq!(weth.usd_cents(), Some(163_381));
+    let mut odd = eth.clone();
+    for (price, cents) in [
+        ("1632", Some(163_200)),
+        ("1632.7", Some(163_270)),
+        ("0.0049", Some(0)),
+    ] {
+        odd.usd_price = price.to_string();
+        assert_eq!(odd.usd_cents(), cents, "{price}");
+    }
+    odd.usd_price = "n/a".to_string();
+    assert_eq!(odd.usd_cents(), None);
 }
 
 #[test]

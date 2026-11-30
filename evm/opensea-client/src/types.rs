@@ -487,6 +487,230 @@ pub struct ListingParameters {
 }
 
 // ============================================================================
+// GET /events/collection/{slug}
+// ============================================================================
+
+/// The event types `/events/collection/{slug}` filters on (`event_type=`, repeatable).
+///
+/// Verified 2026-11-29: the API names these and refuses others (`cancel`, `order`) by
+/// listing these. A listing comes back typed `order` (see [`AssetEvent::Order`]), and a mint
+/// as a `transfer` with `transfer_type: "mint"` — the filter names are not the response tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Sale,
+    Transfer,
+    Mint,
+    Listing,
+    Offer,
+    TraitOffer,
+    CollectionOffer,
+}
+
+impl EventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EventKind::Sale => "sale",
+            EventKind::Transfer => "transfer",
+            EventKind::Mint => "mint",
+            EventKind::Listing => "listing",
+            EventKind::Offer => "offer",
+            EventKind::TraitOffer => "trait_offer",
+            EventKind::CollectionOffer => "collection_offer",
+        }
+    }
+}
+
+/// `GET /events/collection/{slug}` — fixtures `events_*_syndicaterh.json`. Newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionEvents {
+    pub asset_events: Vec<AssetEvent>,
+    /// The cursor for the next (older) page; absent on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// One event, tagged by `event_type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub enum AssetEvent {
+    Sale(SaleEvent),
+    /// A movement, a mint or a burn — [`TransferEvent::transfer_type`] says which.
+    Transfer(TransferEvent),
+    /// A listing or an offer — [`OrderEvent::order_type`] says which.
+    Order(OrderEvent),
+    /// A type this crate does not model. Kept rather than failing the page.
+    #[serde(other)]
+    Other,
+}
+
+impl AssetEvent {
+    /// The token the event is about, when it is about one.
+    pub fn nft(&self) -> Option<&EventNft> {
+        match self {
+            Self::Sale(sale) => Some(&sale.nft),
+            Self::Transfer(transfer) => Some(&transfer.nft),
+            Self::Order(order) => order.asset.as_ref(),
+            Self::Other => None,
+        }
+    }
+}
+
+/// A sale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaleEvent {
+    /// Unix seconds.
+    pub event_timestamp: u64,
+    /// The settling transaction's hash.
+    #[serde(default)]
+    pub transaction: Option<String>,
+    /// The order taken. Empty is possible, as on the stream.
+    #[serde(default)]
+    pub order_hash: String,
+    pub chain: String,
+    pub payment: EventPayment,
+    pub seller: String,
+    pub buyer: String,
+    #[serde(default = "one")]
+    pub quantity: u64,
+    pub nft: EventNft,
+}
+
+/// A movement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferEvent {
+    pub event_timestamp: u64,
+    #[serde(default)]
+    pub transaction: Option<String>,
+    pub chain: String,
+    #[serde(default)]
+    pub transfer_type: TransferType,
+    /// On a mint this is the minter, the same as `to_address` — not the zero address the
+    /// stream writes (observed 2026-11-29).
+    pub from_address: String,
+    pub to_address: String,
+    #[serde(default = "one")]
+    pub quantity: u64,
+    pub nft: EventNft,
+}
+
+/// What kind of movement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferType {
+    #[default]
+    Transfer,
+    Mint,
+    Burn,
+    #[serde(other)]
+    Other,
+}
+
+/// A listing or an offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderEvent {
+    pub event_timestamp: u64,
+    pub order_hash: String,
+    pub chain: String,
+    pub payment: EventPayment,
+    pub order_type: OrderType,
+    /// When the order lapses, unix seconds.
+    #[serde(default)]
+    pub expiration_date: Option<u64>,
+    /// The item, on an item order. Absent on a collection or trait offer.
+    #[serde(default)]
+    pub asset: Option<EventNft>,
+    #[serde(default = "one")]
+    pub quantity: u64,
+    pub maker: String,
+}
+
+/// Which kind of order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderType {
+    Listing,
+    #[serde(other)]
+    Offer,
+}
+
+/// What an event settled for or asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPayment {
+    /// In the token's smallest unit, a decimal string on the wire.
+    #[serde(with = "wasm_safe_serde::u128_required")]
+    pub quantity: u128,
+    /// The zero address for the chain's native coin.
+    pub token_address: String,
+    pub decimals: u8,
+    pub symbol: String,
+}
+
+/// The token an event is about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventNft {
+    pub identifier: String,
+    pub collection: String,
+    pub contract: String,
+    /// The image on OpenSea's CDN; null while OpenSea has not indexed it.
+    #[serde(default)]
+    pub image_url: Option<String>,
+    /// The image OpenSea displays, when it differs from `image_url`.
+    #[serde(default)]
+    pub display_image_url: Option<String>,
+}
+
+impl EventNft {
+    /// The picture to show: the displayed image, else the image.
+    pub fn image(&self) -> Option<&str> {
+        [&self.display_image_url, &self.image_url]
+            .into_iter()
+            .find_map(|url| url.as_deref().filter(|url| !url.is_empty()))
+    }
+}
+
+fn one() -> u64 {
+    1
+}
+
+// ============================================================================
+// GET /chain/{chain}/payment_token/{address}
+// ============================================================================
+
+/// `GET /chain/{chain}/payment_token/{address}` — fixtures `payment_token_{eth,weth}.json`.
+/// The native coin is the zero address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentToken {
+    pub symbol: String,
+    pub address: String,
+    pub chain: String,
+    pub decimals: u8,
+    /// One whole token in USD, as a decimal string (`"1632.78"`).
+    #[serde(rename = "usdPrice")]
+    pub usd_price: String,
+    /// One whole token in ETH, as a decimal string.
+    #[serde(rename = "ethPrice")]
+    pub eth_price: String,
+}
+
+impl PaymentToken {
+    /// One whole token in US cents, rounded down; `None` for a price that is not a decimal.
+    pub fn usd_cents(&self) -> Option<u64> {
+        let (whole, fraction) = self
+            .usd_price
+            .trim()
+            .split_once('.')
+            .unwrap_or((self.usd_price.trim(), ""));
+        let whole: u64 = whole.parse().ok()?;
+        let cents = match fraction.len() {
+            0 => 0,
+            1 => fraction.parse::<u64>().ok()? * 10,
+            _ => fraction[..2].parse::<u64>().ok()?,
+        };
+        whole.checked_mul(100)?.checked_add(cents)
+    }
+}
+
+// ============================================================================
 // Errors
 // ============================================================================
 
