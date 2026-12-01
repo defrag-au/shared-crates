@@ -21,6 +21,7 @@
 //! - [`market`]: one collection's record — [`CollectionMarket`] holds the rolling windows, the
 //!   stream floor, the REST check and the floor estimate. Kept by the collection's own host.
 //! - [`record`]: what the pulse and a collection's host send each other.
+//! - [`interest`]: a collection's host leasing the pulse's attention while someone looks.
 //!
 //! # Honesty rules
 //!
@@ -36,6 +37,7 @@
 
 pub mod book;
 pub mod feed;
+pub mod interest;
 pub mod market;
 pub mod record;
 pub mod token;
@@ -44,6 +46,9 @@ pub mod wire;
 
 pub use book::{BookHead, CollectionPart, IngestReport, PulseBook, Watch};
 pub use feed::{Admitted, Change, Feed, FeedLimits, PulseView};
+pub use interest::{
+    INTEREST_PATH, Interest, InterestReply, LEASE_RENEW_SECS, LEASE_TTL_SECS, MAX_LEASE_SECS,
+};
 pub use market::{CollectionMarket, EstimateError, MarketIngest, RestFloor};
 pub use record::{
     FOLLOW_LAPSE_SECS, Following, MARKET_BATCH_PATH, MARKET_ONBOARD_PATH, MARKET_PULSE_PATH,

@@ -1,0 +1,9 @@
+[package]
+name = "db-plans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Query-plan guards for SQLite-backed stores, run natively against rusqlite"
+
+[dependencies]
+rusqlite = { workspace = true }
