@@ -58,10 +58,31 @@ struct PersonalSign<'a> {
     address: &'a str,
 }
 
+/// What `evm_sign_typed_data` is sent for `message_hex` (`0x…`) by `address`.
+///
+/// `typed_data` is the EIP-712 document **as a JSON string**, not a nested
+/// value: the document is the caller's shape (a marketplace order), and this
+/// bridge has no business modelling it. The plugin parses it and hands the
+/// wallet the object it came from.
+#[derive(Serialize)]
+struct SignTypedData<'a> {
+    typed_data: &'a str,
+    address: &'a str,
+}
+
 /// What `evm_personal_sign` is sent for `message_hex` (`0x…`) by `address`.
 fn personal_sign_json(message_hex: &str, address: &str) -> String {
     serde_json::to_string(&PersonalSign {
         message: message_hex,
+        address,
+    })
+    .unwrap_or_default()
+}
+
+/// What `evm_sign_typed_data` is sent for `typed_data_json` by `address`.
+fn sign_typed_data_json(typed_data_json: &str, address: &str) -> String {
+    serde_json::to_string(&SignTypedData {
+        typed_data: typed_data_json,
         address,
     })
     .unwrap_or_default()
@@ -121,7 +142,7 @@ fn icon_len_ok(rgba: &[u8], size: u16) -> bool {
 mod imp {
     use super::{
         ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId, icon_len_ok,
-        personal_sign_json,
+        personal_sign_json, sign_typed_data_json,
     };
     use sapp_jsutils::JsObject;
 
@@ -132,6 +153,7 @@ mod imp {
         fn evm_chain_id() -> i32;
         fn evm_switch_chain(request: JsObject) -> i32;
         fn evm_personal_sign(request: JsObject) -> i32;
+        fn evm_sign_typed_data(request: JsObject) -> i32;
         fn evm_icon(id: JsObject, size: u32) -> i32;
         fn evm_icon_pixels(req: i32) -> JsObject;
         fn evm_disconnect();
@@ -179,6 +201,15 @@ mod imp {
         ReqId(unsafe { evm_personal_sign(JsObject::string(&json)) })
     }
 
+    /// EIP-712 `eth_signTypedData_v4` of `typed_data_json` by `address`, through
+    /// the connected wallet. `typed_data_json` is the full document — domain,
+    /// types, primaryType, message — as JSON text. On ok, `data` is the
+    /// signature (`0x…`); a reader refusing is `Declined`.
+    pub fn sign_typed_data(typed_data_json: &str, address: &str) -> ReqId {
+        let json = sign_typed_data_json(typed_data_json, address);
+        ReqId(unsafe { evm_sign_typed_data(JsObject::string(&json)) })
+    }
+
     pub fn icon(id: &str, size: u16) -> ReqId {
         ReqId(unsafe { evm_icon(JsObject::string(id), u32::from(size)) })
     }
@@ -222,7 +253,7 @@ mod imp {
 mod imp {
     use super::{
         ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId,
-        personal_sign_json,
+        personal_sign_json, sign_typed_data_json,
     };
 
     pub fn list_wallets() -> Vec<EvmWallet> {
@@ -231,6 +262,11 @@ mod imp {
     pub fn personal_sign(message_hex: &str, address: &str) -> ReqId {
         // Built natively too, so the request's shape is checked off the web.
         let _ = personal_sign_json(message_hex, address);
+        ReqId(0)
+    }
+    pub fn sign_typed_data(typed_data_json: &str, address: &str) -> ReqId {
+        // Built natively too, so the request's shape is checked off the web.
+        let _ = sign_typed_data_json(typed_data_json, address);
         ReqId(0)
     }
     pub fn connect(_id: &str, _silent: bool) -> ReqId {
@@ -266,13 +302,13 @@ mod imp {
 
 pub use imp::*;
 
-/// Plugin version handshake for `evm.js`, which declares `version: 4`.
+/// Plugin version handshake for `evm.js`, which declares `version: 5`.
 /// Bumped 1 → 2 with `switch_chain`, 2 → 3 with `recheck`, 3 → 4 with
-/// `personal_sign`.
+/// `personal_sign`, 4 → 5 with `sign_typed_data`.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 extern "C" fn evm_crate_version() -> u32 {
-    4
+    5
 }
 
 #[cfg(test)]
@@ -316,6 +352,31 @@ mod tests {
             personal_sign_json("0x4869", "0xab"),
             r#"{"message":"0x4869","address":"0xab"}"#
         );
+    }
+
+    /// The typed-data document is carried as a string so the plugin can parse
+    /// it back into the object the wallet expects. A nested value here would be
+    /// equivalent on the wire; a string is what keeps this bridge from having
+    /// to model a marketplace order.
+    #[test]
+    fn a_typed_data_signature_request_carries_the_document_as_text() {
+        #[derive(serde::Deserialize)]
+        struct Sent {
+            typed_data: String,
+            address: String,
+        }
+
+        let document = r#"{"primaryType":"Order","domain":{"name":"Seaport"}}"#;
+        let request = sign_typed_data_json(document, "0xab");
+
+        assert_eq!(
+            request,
+            r#"{"typed_data":"{\"primaryType\":\"Order\",\"domain\":{\"name\":\"Seaport\"}}","address":"0xab"}"#
+        );
+        // And the string is the document itself, not a wrapper around it.
+        let parsed: Sent = serde_json::from_str(&request).expect("the request is JSON");
+        assert_eq!(parsed.typed_data, document);
+        assert_eq!(parsed.address, "0xab");
     }
 
     #[test]

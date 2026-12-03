@@ -277,6 +277,24 @@ pub struct Trait {
     pub value: String,
 }
 
+/// The rarity block of an `NftDetailed` — fixture `nft_sentience_4860.json`.
+///
+/// `strategy_id` + `strategy_version` name **whose** ranking this is, which is
+/// the whole reason to read the block: `openrarity` `1.0` is OpenRarity's own
+/// scheme, and anything else is a scheme we must attribute to OpenSea rather
+/// than to us. `rank` is `null` for a token OpenSea has not scored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rarity {
+    /// 1 is rarest. `null` when this token has no rank under the collection's
+    /// strategy.
+    #[serde(default)]
+    pub rank: Option<i64>,
+    /// `"openrarity"`, observed. Kept a string: the set is OpenSea's to extend.
+    pub strategy_id: String,
+    /// `"1.0"`, observed.
+    pub strategy_version: String,
+}
+
 /// One NFT of `GET /chain/{chain}/contract/{address}/nfts` — fixture
 /// `contract_stonkbrokers_nfts_page.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,6 +383,11 @@ pub struct NftDetails {
     /// The complete trait set. Absent and empty mean the same thing.
     #[serde(default)]
     pub traits: Vec<Trait>,
+    /// OpenSea's own rarity block. Absent on the list endpoint, present on this
+    /// one and on the batch response; `None` where OpenSea has not scored the
+    /// token.
+    #[serde(default)]
+    pub rarity: Option<Rarity>,
 }
 
 impl NftDetails {
@@ -396,6 +419,37 @@ impl NftDetails {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NftResponse {
     pub nft: NftDetails,
+}
+
+// ============================================================================
+// POST /nfts/batch
+// ============================================================================
+
+/// One identifier of `POST /nfts/batch` — chain, contract, token id.
+///
+/// Borrowed because the caller builds a batch per page and the strings come
+/// from its own rows; a batch is not a value worth owning twice.
+#[derive(Debug, Clone, Serialize)]
+pub struct NftIdentifier<'a> {
+    pub chain: &'a str,
+    pub contract_address: &'a str,
+    pub token_id: &'a str,
+}
+
+/// The request body: `{"identifiers":[…]}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct NftBatchRequest<'a> {
+    pub identifiers: &'a [NftIdentifier<'a>],
+}
+
+/// The 200 body of `POST /nfts/batch`.
+///
+/// Tokens OpenSea does not have are **silently omitted**, so the response is a
+/// subset of what was asked for and a caller must key it by identifier rather
+/// than by position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NftBatchResponse {
+    pub nfts: Vec<NftDetails>,
 }
 
 // ============================================================================

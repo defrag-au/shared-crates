@@ -116,7 +116,7 @@ impl Default for DebagOptions {
             group_size: 0,
             sweep_dust: false,
             strategy: UtxoDistributionStrategy::PolicyIsolation,
-            major_threshold: 4,
+            major_threshold: 60,
         }
     }
 }

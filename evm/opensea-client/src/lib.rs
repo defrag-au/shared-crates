@@ -198,12 +198,26 @@ impl OpenseaClient {
         slug: &str,
         limit: Option<u32>,
     ) -> Result<BestListings, OpenseaError> {
-        self.get_json(&format!(
+        self.best_listings_page(slug, limit, None).await
+    }
+
+    /// The same endpoint, one page at `cursor` — the previous page's `next`, passed back
+    /// unchanged. A browse book pages until `next` is absent; a floor check reads one page.
+    pub async fn best_listings_page(
+        &self,
+        slug: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<BestListings, OpenseaError> {
+        let mut path = format!(
             "/listings/collection/{}/best?limit={}",
             encode_query_value(slug),
             limit.unwrap_or(10)
-        ))
-        .await
+        );
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
     }
 
     /// `GET /events/collection/{slug}` — one page of events of `kinds`, newest first, after
@@ -246,6 +260,39 @@ impl OpenseaClient {
             encode_query_value(address)
         ))
         .await
+    }
+
+    /// `POST /nfts/batch` — up to a page of tokens in one request.
+    ///
+    /// The only endpoint that carries rarity for a whole page: a collection's
+    /// NFT list has no `rarity` on any entry (verified in the fixture), while
+    /// every `NftDetailed` here does. Tokens OpenSea does not hold are omitted
+    /// from the answer, so a caller joins the result by identifier.
+    pub async fn nfts_batch(
+        &self,
+        identifiers: &[NftIdentifier<'_>],
+    ) -> Result<Vec<NftDetails>, OpenseaError> {
+        let url = format!("{BASE_URL}/nfts/batch");
+        let body = NftBatchRequest { identifiers };
+        let response = self
+            .client
+            .request_text_with_details(HttpMethod::POST, &url, Some(&body))
+            .await?;
+
+        if !(200..300).contains(&response.status_code) {
+            if response.status_code == 429 {
+                return Err(OpenseaError::RateLimited {
+                    retry_after_seconds: response.retry_after_seconds(),
+                });
+            }
+            return Err(OpenseaError::Api {
+                status: response.status_code,
+                errors: parse_errors(&response.data),
+            });
+        }
+
+        let batch: NftBatchResponse = serde_json::from_str(&response.data)?;
+        Ok(batch.nfts)
     }
 
     /// The escape hatch: any `/api/v2` path, with your own type, using this

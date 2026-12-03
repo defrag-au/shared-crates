@@ -12,8 +12,8 @@
 
 use opensea_client::{
     AssetEvent, BestListings, ChainInfo, ChainSlug, CollectionDetails, CollectionEvents,
-    CollectionPage, CollectionStats, Contract, NftPage, NftResponse, OpenseaClient, OrderType,
-    PaymentToken, TransferType,
+    CollectionPage, CollectionStats, Contract, NftBatchResponse, NftPage, NftResponse,
+    OpenseaClient, OrderType, PaymentToken, TransferType,
 };
 
 const CHAINS: &str = include_str!("fixtures/chains.json");
@@ -278,6 +278,49 @@ fn a_captured_single_nft_parses_and_prefers_its_ipfs_original() {
             .is_some_and(|url| url.contains("seadn.io"))
     );
     assert!(nft.display_image_url.is_some());
+}
+
+#[test]
+fn the_single_nft_capture_names_the_scheme_that_ranked_it() {
+    // The batch endpoint is the only way to read a whole page's rarity, and the
+    // block is the same one the single-NFT capture carries. Pinned here so a
+    // change to the shape fails offline: `openrarity 1.0`, rank 4,866.
+    let response: NftResponse =
+        serde_json::from_str(NFT_SENTIENCE).expect("the Sentience capture should parse");
+    let rarity = response
+        .nft
+        .rarity
+        .as_ref()
+        .expect("the capture carries a rarity block");
+
+    assert_eq!(rarity.strategy_id, "openrarity");
+    assert_eq!(rarity.strategy_version, "1.0");
+    assert_eq!(rarity.rank, Some(4866));
+}
+
+#[test]
+fn a_batch_response_is_the_detailed_nft_inside_a_nfts_envelope() {
+    // No batch capture exists yet, so the envelope is exercised over the real
+    // captured body: `POST /nfts/batch` answers `{"nfts":[NftDetailed…]}` and an
+    // `NftDetailed` is the single endpoint's object. A caller joins by
+    // identifier — OpenSea silently omits tokens it does not hold — so the test
+    // also pins that an omitted token is simply absent.
+    let response: NftResponse =
+        serde_json::from_str(NFT_SENTIENCE).expect("the Sentience capture should parse");
+    let nft = serde_json::to_string(&response.nft).expect("the NFT serialises");
+    let body = format!("{{\"nfts\":[{nft}]}}");
+
+    let batch: NftBatchResponse = serde_json::from_str(&body).expect("the batch envelope parses");
+
+    assert_eq!(batch.nfts.len(), 1);
+    assert_eq!(batch.nfts[0].identifier, "4860");
+    assert_eq!(
+        batch.nfts[0]
+            .rarity
+            .as_ref()
+            .map(|r| r.strategy_id.as_str()),
+        Some("openrarity")
+    );
 }
 
 #[test]

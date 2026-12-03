@@ -81,6 +81,26 @@ pub enum RestFloor {
     },
 }
 
+/// One listing from a marketplace REST page, for [`CollectionMarket::ingest_rest_listings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestListing {
+    pub order: String,
+    pub token: TokenRef,
+    pub price: Price,
+    /// When it lapses, unix seconds, where the marketplace says.
+    pub ends_at: Option<u64>,
+}
+
+/// A live ask as a reader maps it — the ownership worker's browse book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveAsk {
+    pub order: String,
+    pub token: TokenRef,
+    pub price: Price,
+    pub source: FloorSource,
+    pub ends_at: Option<u64>,
+}
+
 /// Why [`CollectionMarket::estimate_floor`] did nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EstimateError {
@@ -198,6 +218,59 @@ impl CollectionMarket {
     /// not spend the read until it is.
     pub fn estimate_wanted(&self, now: u64) -> bool {
         self.estimate == Estimate::Wanted && self.floor(now) != Floor::Unknown
+    }
+
+    /// Every live ask at `now`: the stream's and the REST checks', in book order.
+    ///
+    /// The book is bounded ([`MAX_ASKS`], cheapest kept); a reader that needs the
+    /// whole market pages the marketplace itself.
+    pub fn live_asks(&self, now: u64) -> Vec<LiveAsk> {
+        self.asks
+            .iter()
+            .filter(|ask| ask.is_live(now))
+            .map(|ask| LiveAsk {
+                order: ask.order.clone(),
+                token: ask.token.clone(),
+                price: ask.price.clone(),
+                source: ask.source,
+                ends_at: ask.ends_at,
+            })
+            .collect()
+    }
+
+    /// Merges a page of marketplace listings into the book.
+    ///
+    /// Adds what the book does not hold and replaces an order it does (its price
+    /// or expiry moved). Nothing is removed: closures are the stream's, and a page
+    /// is not a statement about what is absent. The caller must be following the
+    /// collection, so a listing withdrawn after the page is read still arrives as
+    /// a cancellation.
+    ///
+    /// Returns how many asks were added or changed.
+    pub fn ingest_rest_listings(&mut self, listings: &[RestListing]) -> u32 {
+        let mut touched = 0;
+        for listing in listings {
+            let ask = Ask {
+                order: listing.order.clone(),
+                token: listing.token.clone(),
+                price: listing.price.clone(),
+                source: FloorSource::Rest,
+                ends_at: listing.ends_at,
+            };
+            match self.asks.iter_mut().find(|held| held.order == ask.order) {
+                Some(held) if *held != ask => {
+                    *held = ask;
+                    touched += 1;
+                }
+                Some(_) => {}
+                None => {
+                    self.asks.push(ask);
+                    touched += 1;
+                }
+            }
+        }
+        self.bound_asks();
+        touched
     }
 
     /// Estimates the floor over the stretch before the host recorded one, from the
@@ -730,6 +803,42 @@ pub(crate) mod tests {
             price: eth(wei),
             ends_at,
         }
+    }
+
+    fn rest_listing(token_id: &str, order: &str, wei: u128, ends_at: Option<u64>) -> RestListing {
+        RestListing {
+            order: order.to_string(),
+            token: token(token_id),
+            price: eth(wei),
+            ends_at,
+        }
+    }
+
+    #[test]
+    fn rest_listings_add_to_the_book_and_a_later_page_replaces_their_order() {
+        let mut market = market();
+        let first = rest_listing("7", "0xaa", 1_000, None);
+        assert_eq!(market.ingest_rest_listings(&[first.clone()]), 1);
+        assert_eq!(market.live_asks(NOW).len(), 1);
+        assert_eq!(
+            market.ingest_rest_listings(&[first]),
+            0,
+            "the same order is not touched twice"
+        );
+
+        let repriced = rest_listing("7", "0xaa", 2_000, Some(NOW + 60));
+        assert_eq!(market.ingest_rest_listings(&[repriced]), 1);
+        let asks = market.live_asks(NOW);
+        assert_eq!(asks[0].price, eth(2_000));
+        assert_eq!(asks[0].ends_at, Some(NOW + 60));
+        assert_eq!(asks[0].source, FloorSource::Rest);
+    }
+
+    #[test]
+    fn live_asks_skip_a_rest_listing_that_has_lapsed() {
+        let mut market = market();
+        market.ingest_rest_listings(&[rest_listing("7", "0xaa", 1_000, Some(NOW - 1))]);
+        assert!(market.live_asks(NOW).is_empty());
     }
 
     #[test]

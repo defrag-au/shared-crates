@@ -29,6 +29,12 @@ struct CallRequest<'a> {
     data: &'a HexData,
 }
 
+/// The one header field [`EvmRpcClient::block_timestamp`] reads.
+#[derive(Debug, Deserialize)]
+struct BlockHeader {
+    timestamp: Quantity,
+}
+
 /// One JSON-RPC request.
 #[derive(Debug, Serialize)]
 struct RpcRequest<'a, P> {
@@ -164,6 +170,19 @@ impl EvmRpcClient {
         Ok(quantity.get())
     }
 
+    /// `eth_getBlockByNumber`'s `timestamp` — chain time, unix seconds.
+    ///
+    /// One field of the header is modelled, not the whole block: a caller that
+    /// needs to order an off-chain event against on-chain logs wants the clock,
+    /// and deserialising transactions and receipts it will not read is both
+    /// slower and a wider compatibility surface.
+    pub async fn block_timestamp(&self, block: u64) -> Result<u64, RpcError> {
+        let header: BlockHeader = self
+            .call("eth_getBlockByNumber", (Quantity::from(block), false))
+            .await?;
+        Ok(header.timestamp.get())
+    }
+
     /// `eth_call` against one block.
     pub async fn eth_call(
         &self,
@@ -280,6 +299,18 @@ mod tests {
             serde_json::to_string(&params).unwrap(),
             format!(r#"[{{"to":"{to}","data":"0x6352211e"}},"latest"]"#)
         );
+    }
+
+    #[test]
+    fn a_block_number_and_the_header_timestamp_are_quantities() {
+        // The params are positional: a quantity and "not full transactions".
+        assert_eq!(
+            serde_json::to_string(&(Quantity::from(42_u64), false)).unwrap(),
+            r#"["0x2a",false]"#
+        );
+        let header: BlockHeader =
+            serde_json::from_str(r#"{"timestamp":"0x64","transactions":[]}"#).unwrap();
+        assert_eq!(header.timestamp.get(), 100);
     }
 
     #[test]
