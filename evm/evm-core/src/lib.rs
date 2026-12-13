@@ -18,6 +18,8 @@
 //!   time for a named signer, and the I/O-free machine that carries it from
 //!   "is it still needed?" to "the contract now says so". An owner setting a
 //!   provenance hash and a holder moving a token are the same machine.
+//! - **Batches** ([`batch`]): EIP-5792's `wallet_sendCalls` request, and the
+//!   wallet's capabilities and batch status as they are read.
 //!
 //! # Every constant here was checked, not recalled
 //!
@@ -27,6 +29,7 @@
 
 pub mod abi;
 pub mod address;
+pub mod batch;
 pub mod block;
 pub mod erc721;
 pub mod hex;

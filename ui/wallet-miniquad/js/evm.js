@@ -10,12 +10,15 @@
 //
 // Surface: list, connect (prompting or silent), chain id, switch chain, icon,
 // disconnect, events (accounts and chain changed), a recheck that reports
-// like an event, sign, send a transaction, call, read a receipt, cancel, poll.
+// like an event, sign, send a transaction, call, read a receipt, any other
+// provider request, cancel, poll.
 //
 // Plugin version 2: adds `evm_switch_chain`. Version 3: adds `evm_recheck`.
 // Version 4: adds `evm_personal_sign`. Version 5: adds
 // `evm_sign_typed_data`. Version 6: adds `evm_send_transaction`, `evm_call`
-// and `evm_receipt`.
+// and `evm_receipt`. Version 7: adds `evm_request`, any provider method with
+// JSON params and a JSON result — EIP-5792's batch calls go through it, typed
+// on the Rust side.
 
 (function () {
     let nextReqId = 1;
@@ -297,6 +300,16 @@
         return providerRequest('eth_getTransactionReceipt', [hash], true);
     }
 
+    // Any provider method on the connected wallet: `request` is the JSON
+    // `{ method, params }`. On ok, `data` is the result as JSON. For the calls
+    // with no dedicated entry above — EIP-5792's `wallet_getCapabilities`,
+    // `wallet_sendCalls` and `wallet_getCallsStatus` — whose shapes are Rust's
+    // to type, so a new method needs no new plugin version.
+    function evm_request(request_handle) {
+        const request = JSON.parse(consume_js_object(request_handle));
+        return providerRequest(request.method, request.params || [], true);
+    }
+
     // The icon an announcement carries, rasterised to RGBA — as wallet.js
     // does for CIP-30, so an SVG needs no decoder on the Rust side.
     function evm_icon(id_handle, size) {
@@ -406,6 +419,7 @@
         importObject.env.evm_send_transaction = evm_send_transaction;
         importObject.env.evm_call = evm_call;
         importObject.env.evm_receipt = evm_receipt;
+        importObject.env.evm_request = evm_request;
         importObject.env.evm_icon = evm_icon;
         importObject.env.evm_icon_pixels = evm_icon_pixels;
         importObject.env.evm_disconnect = evm_disconnect;
@@ -415,5 +429,5 @@
         importObject.env.evm_poll = evm_poll;
     };
 
-    miniquad_add_plugin({ register_plugin, version: 6, name: 'evm' });
+    miniquad_add_plugin({ register_plugin, version: 7, name: 'evm' });
 })();

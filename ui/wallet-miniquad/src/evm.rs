@@ -13,7 +13,8 @@
 //! builds get stubs: no wallets, and every request fails with "web-only".
 
 use chains::EvmChainParams;
-use evm_core::{Receipt, TransactionRequest, TxHash};
+use evm_core::batch::{self, CallsStatus, Capabilities, SendCalls, Sent};
+use evm_core::{Address, Receipt, TransactionRequest, TxHash};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{FailureKind, PollResultDetailed, ReqId};
@@ -148,6 +149,49 @@ fn transaction_json(request: &TransactionRequest) -> String {
     serde_json::to_string(request).unwrap_or_default()
 }
 
+/// A provider request with no dedicated entry, as `evm_request` takes it.
+#[derive(Serialize)]
+struct ProviderRequest<'a, P: Serialize> {
+    method: &'a str,
+    params: P,
+}
+
+fn provider_request_json<P: Serialize>(method: &str, params: P) -> String {
+    serde_json::to_string(&ProviderRequest { method, params }).unwrap_or_default()
+}
+
+/// `wallet_getCapabilities` for `account` on `chain_id`.
+fn capabilities_json(account: &Address, chain_id: u64) -> String {
+    provider_request_json(
+        "wallet_getCapabilities",
+        (account, [batch::chain_hex(chain_id)]),
+    )
+}
+
+fn send_calls_json(calls: &SendCalls) -> String {
+    provider_request_json("wallet_sendCalls", [calls])
+}
+
+fn calls_status_json(id: &str) -> String {
+    provider_request_json("wallet_getCallsStatus", [id])
+}
+
+/// A [`capabilities`]'s answer. A wallet that refuses the method does not
+/// batch: that is the poll's error, [`Batching::Unsupported`] to the caller.
+pub fn parse_capabilities(data: &str) -> Result<Capabilities, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
+/// A [`send_calls`]'s answer: the batch's id.
+pub fn parse_sent(data: &str) -> Result<Sent, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
+/// A [`calls_status`]'s answer.
+pub fn parse_calls_status(data: &str) -> Result<CallsStatus, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
 /// A [`send_transaction`]'s answer: the hash the wallet returned.
 pub fn parse_tx_hash(data: &str) -> Result<TxHash, evm_core::TxHashError> {
     TxHash::parse(data)
@@ -178,10 +222,12 @@ fn icon_len_ok(rgba: &[u8], size: u16) -> bool {
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::{
-        ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId, icon_len_ok,
-        personal_sign_json, sign_typed_data_json, transaction_json,
+        ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId,
+        calls_status_json, capabilities_json, icon_len_ok, personal_sign_json, send_calls_json,
+        sign_typed_data_json, transaction_json,
     };
-    use evm_core::{TransactionRequest, TxHash};
+    use evm_core::batch::SendCalls;
+    use evm_core::{Address, TransactionRequest, TxHash};
     use sapp_jsutils::JsObject;
 
     #[link(wasm_import_module = "env")]
@@ -195,6 +241,7 @@ mod imp {
         fn evm_send_transaction(request: JsObject) -> i32;
         fn evm_call(request: JsObject) -> i32;
         fn evm_receipt(hash: JsObject) -> i32;
+        fn evm_request(request: JsObject) -> i32;
         fn evm_icon(id: JsObject, size: u32) -> i32;
         fn evm_icon_pixels(req: i32) -> JsObject;
         fn evm_disconnect();
@@ -273,6 +320,30 @@ mod imp {
         ReqId(unsafe { evm_receipt(JsObject::string(tx.as_str())) })
     }
 
+    fn request(json: &str) -> ReqId {
+        ReqId(unsafe { evm_request(JsObject::string(json)) })
+    }
+
+    /// EIP-5792 `wallet_getCapabilities` for `account` on `chain_id`. On ok,
+    /// `data` is the capabilities' JSON ([`super::parse_capabilities`]); a
+    /// wallet without the method fails it.
+    pub fn capabilities(account: &Address, chain_id: u64) -> ReqId {
+        request(&capabilities_json(account, chain_id))
+    }
+
+    /// EIP-5792 `wallet_sendCalls` of `calls`: one approval for all of them.
+    /// On ok, `data` is the batch's id ([`super::parse_sent`]); a reader
+    /// refusing is `Declined`.
+    pub fn send_calls(calls: &SendCalls) -> ReqId {
+        request(&send_calls_json(calls))
+    }
+
+    /// EIP-5792 `wallet_getCallsStatus` of batch `id`. On ok, `data` is the
+    /// status's JSON ([`super::parse_calls_status`]).
+    pub fn calls_status(id: &str) -> ReqId {
+        request(&calls_status_json(id))
+    }
+
     pub fn icon(id: &str, size: u16) -> ReqId {
         ReqId(unsafe { evm_icon(JsObject::string(id), u32::from(size)) })
     }
@@ -316,12 +387,27 @@ mod imp {
 mod imp {
     use super::{
         ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId,
-        personal_sign_json, sign_typed_data_json, transaction_json,
+        calls_status_json, capabilities_json, personal_sign_json, send_calls_json,
+        sign_typed_data_json, transaction_json,
     };
-    use evm_core::{TransactionRequest, TxHash};
+    use evm_core::batch::SendCalls;
+    use evm_core::{Address, TransactionRequest, TxHash};
 
     pub fn list_wallets() -> Vec<EvmWallet> {
         Vec::new()
+    }
+    pub fn capabilities(account: &Address, chain_id: u64) -> ReqId {
+        // Built natively too, so the request's shape is checked off the web.
+        let _ = capabilities_json(account, chain_id);
+        ReqId(0)
+    }
+    pub fn send_calls(calls: &SendCalls) -> ReqId {
+        let _ = send_calls_json(calls);
+        ReqId(0)
+    }
+    pub fn calls_status(id: &str) -> ReqId {
+        let _ = calls_status_json(id);
+        ReqId(0)
     }
     pub fn send_transaction(request: &TransactionRequest) -> ReqId {
         // Built natively too, so the request's shape is checked off the web.
@@ -378,14 +464,16 @@ mod imp {
 
 pub use imp::*;
 
-/// Plugin version handshake for `evm.js`, which declares `version: 6`.
+/// Plugin version handshake for `evm.js`, which declares `version: 7`.
 /// Bumped 1 → 2 with `switch_chain`, 2 → 3 with `recheck`, 3 → 4 with
 /// `personal_sign`, 4 → 5 with `sign_typed_data`, 5 → 6 with
-/// `send_transaction`, `call` and `transaction_receipt`.
+/// `send_transaction`, `call` and `transaction_receipt`, 6 → 7 with the
+/// generic request EIP-5792's `capabilities`, `send_calls` and `calls_status`
+/// go through.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 extern "C" fn evm_crate_version() -> u32 {
-    6
+    7
 }
 
 #[cfg(test)]
@@ -529,5 +617,29 @@ mod tests {
         let wallets: Vec<EvmWallet> =
             serde_json::from_str(r#"[{"id":"u-1","name":"Rabby"}]"#).unwrap();
         assert_eq!(wallets[0].rdns, "");
+    }
+
+    #[test]
+    fn the_batch_requests_carry_eip_5792s_params() {
+        let account = Address::parse("0x61040e143a77f165ba44543af4a079f2c809d14b").unwrap();
+        assert_eq!(
+            capabilities_json(&account, 4663),
+            r#"{"method":"wallet_getCapabilities","params":["0x61040e143a77f165ba44543af4a079f2c809d14b",["0x1237"]]}"#
+        );
+        assert_eq!(
+            calls_status_json("0xabc"),
+            r#"{"method":"wallet_getCallsStatus","params":["0xabc"]}"#
+        );
+        let calls = SendCalls::new(account, 4663, &[]);
+        assert_eq!(
+            send_calls_json(&calls),
+            r#"{"method":"wallet_sendCalls","params":[{"version":"2.0.0","from":"0x61040e143a77f165ba44543af4a079f2c809d14b","chainId":"0x1237","atomicRequired":false,"calls":[]}]}"#
+        );
+    }
+
+    #[test]
+    fn the_plugin_and_the_crate_agree_on_the_version() {
+        assert!(crate::EVM_PLUGIN_JS.contains("version: 7, name: 'evm'"));
+        assert!(crate::EVM_PLUGIN_JS.contains("importObject.env.evm_request = evm_request"));
     }
 }

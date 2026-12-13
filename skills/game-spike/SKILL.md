@@ -46,6 +46,10 @@ See the rules `defrag-runtime-pairs` and `defrag-rules-emit-events`. In short:
 
 Read `shared-crates/gaming/macroquad-gamekit/CATALOG.md` first, and the rule `defrag-macroquad-traps`.
 
+- **A lifecycle is a statig machine.** A request's life, a multi-step flow, a screen's loading
+  states: a pure machine, fed events by a host that owns the I/O, with side effects in entry
+  actions. Not an enum with flags beside it on the screen. Rule
+  `defrag-macroquad-lifecycles-are-state-machines`; the kit's `wallet_connection.rs` is the shape.
 - **Never write the frame loop.** Implement the kit's `app::Game` (`update`, `draw`, `backdrop`,
   and as needed `ready`, `capture_due`, `capture_note`, `shake`) and hand it to `app::run(DESIGN,
   game)`. The loop brings the clock, `--shot`/`--at`/`--size` captures, settling while a tiling

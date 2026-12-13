@@ -24,7 +24,45 @@ use crate::uint256::{U256, U256Error};
 pub const WORD: usize = 32;
 
 /// The parameter types [`Function`] encodes, as a canonical signature names them.
-const SUPPORTED: &[&str] = &["address", "uint256", "bool", "bytes32", "string", "bytes"];
+/// Beside these, any `uint<N>` (`N` a multiple of 8, up to 256) — see [`uint_bits`].
+const SUPPORTED: &[&str] = &[
+    "address",
+    "uint256",
+    "bool",
+    "bytes32",
+    "string",
+    "bytes",
+    "address[]",
+];
+
+/// The width of a `uint<N>` parameter, when `param` is one Solidity accepts.
+fn uint_bits(param: &str) -> Option<u16> {
+    let digits = param.strip_prefix("uint")?;
+    if digits.starts_with('0') {
+        return None;
+    }
+    let bits: u16 = digits.parse().ok()?;
+    (bits.is_multiple_of(8) && (8..=256).contains(&bits)).then_some(bits)
+}
+
+/// Whether `arg` may stand for a parameter of type `param`. A [`AbiValue::Uint`]
+/// stands for any `uint<N>`; whether it fits is [`fits`]'s question.
+fn accepts(param: &str, arg: &AbiValue) -> bool {
+    match arg {
+        AbiValue::Uint(_) => uint_bits(param).is_some(),
+        _ => arg.type_name() == param,
+    }
+}
+
+/// Whether `arg` fits `param`'s width: a `uint48` argument with bits above its
+/// low 48 is a different number by the time the contract reads it.
+fn fits(param: &str, arg: &AbiValue) -> bool {
+    let (AbiValue::Uint(value), Some(bits)) = (arg, uint_bits(param)) else {
+        return true;
+    };
+    let unused = WORD - usize::from(bits / 8);
+    value.as_bytes()[..unused].iter().all(|byte| *byte == 0)
+}
 
 /// Why a value was not the shape the ABI or the call promised.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +98,8 @@ pub enum AbiError {
         expected: String,
         got: &'static str,
     },
+    /// A number too large for its parameter's width (`uint48`, `uint8`, …).
+    TooWide { index: usize, expected: String },
     /// A dynamic value's offset or length points outside the data.
     OutOfRange,
     /// A `string` return that is not UTF-8.
@@ -90,7 +130,7 @@ impl fmt::Display for AbiError {
             }
             Self::UnsupportedType(name) => write!(
                 formatter,
-                "parameter type {name:?} is not one this encoder writes ({})",
+                "parameter type {name:?} is not one this encoder writes ({}, uint8…uint256)",
                 SUPPORTED.join(", ")
             ),
             Self::ArgumentCount { expected, got } => {
@@ -104,6 +144,9 @@ impl fmt::Display for AbiError {
                 formatter,
                 "argument {index} should be {expected}, got {got}"
             ),
+            Self::TooWide { index, expected } => {
+                write!(formatter, "argument {index} does not fit in a {expected}")
+            }
             Self::OutOfRange => {
                 formatter.write_str("a dynamic value's offset or length is outside the data")
             }
@@ -141,10 +184,15 @@ pub enum AbiValue {
     Bytes32([u8; WORD]),
     String(String),
     Bytes(Vec<u8>),
+    /// `address[]`: dynamic, so it goes in the tail as a length and one word
+    /// per address.
+    AddressArray(Vec<Address>),
 }
 
 impl AbiValue {
-    /// The canonical type name a signature uses for it.
+    /// The canonical type name a signature uses for it. A [`Self::Uint`] is
+    /// named `uint256` here, and also encodes for a narrower `uint<N>`
+    /// parameter it fits.
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Address(_) => "address",
@@ -153,6 +201,7 @@ impl AbiValue {
             Self::Bytes32(_) => "bytes32",
             Self::String(_) => "string",
             Self::Bytes(_) => "bytes",
+            Self::AddressArray(_) => "address[]",
         }
     }
 
@@ -164,15 +213,24 @@ impl AbiValue {
             Self::Uint(value) => Some(*value.as_bytes()),
             Self::Bool(flag) => Some(*U256::from_u64(u64::from(*flag)).as_bytes()),
             Self::Bytes32(word) => Some(*word),
-            Self::String(_) | Self::Bytes(_) => None,
+            Self::String(_) | Self::Bytes(_) | Self::AddressArray(_) => None,
         }
     }
 
-    /// A dynamic value's tail: its length, then its bytes padded to a word.
+    /// A dynamic value's tail: its length, then its bytes padded to a word —
+    /// or, for an array, its length then one word per element.
     fn tail(&self) -> Vec<u8> {
         let bytes: &[u8] = match self {
             Self::String(text) => text.as_bytes(),
             Self::Bytes(bytes) => bytes,
+            Self::AddressArray(addresses) => {
+                let mut out = Vec::with_capacity(WORD * (1 + addresses.len()));
+                out.extend_from_slice(U256::from_u64(addresses.len() as u64).as_bytes());
+                for address in addresses {
+                    out.extend_from_slice(&address.to_word());
+                }
+                return out;
+            }
             _ => return Vec::new(),
         };
         let padded = bytes.len().div_ceil(WORD) * WORD;
@@ -221,7 +279,7 @@ impl Function {
             if param.is_empty() || param.contains(' ') {
                 return Err(bad());
             }
-            if !SUPPORTED.contains(&param.as_str()) {
+            if !SUPPORTED.contains(&param.as_str()) && uint_bits(param).is_none() {
                 return Err(AbiError::UnsupportedType(param.clone()));
             }
         }
@@ -250,37 +308,51 @@ impl Function {
             });
         }
         for (index, (arg, param)) in args.iter().zip(&self.params).enumerate() {
-            if arg.type_name() != param {
+            if !accepts(param, arg) {
                 return Err(AbiError::ArgumentType {
                     index,
                     expected: param.clone(),
                     got: arg.type_name(),
                 });
             }
-        }
-
-        let head_len = args.len() * WORD;
-        let mut head = Vec::with_capacity(head_len);
-        let mut tail = Vec::new();
-        for arg in args {
-            match arg.static_word() {
-                Some(word) => head.extend_from_slice(&word),
-                None => {
-                    // The offset counts from the start of the arguments, not
-                    // from the selector.
-                    let offset = U256::from_u64((head_len + tail.len()) as u64);
-                    head.extend_from_slice(offset.as_bytes());
-                    tail.extend(arg.tail());
-                }
+            if !fits(param, arg) {
+                return Err(AbiError::TooWide {
+                    index,
+                    expected: param.clone(),
+                });
             }
         }
 
-        let mut data = Vec::with_capacity(4 + head.len() + tail.len());
+        let encoded = encode(args);
+        let mut data = Vec::with_capacity(4 + encoded.len());
         data.extend_from_slice(&self.selector);
-        data.extend(head);
-        data.extend(tail);
+        data.extend(encoded);
         Ok(HexData::from_bytes(&data))
     }
+}
+
+/// Values laid out as the ABI lays out a call's arguments or a function's
+/// return: the head (static words, and offsets for dynamic values), then the
+/// tail. What a contract returns for `string baseURI()` is `encode` of that
+/// one string — which is how a read-back is compared with what was sent.
+pub fn encode(args: &[AbiValue]) -> Vec<u8> {
+    let head_len = args.len() * WORD;
+    let mut head = Vec::with_capacity(head_len);
+    let mut tail = Vec::new();
+    for arg in args {
+        match arg.static_word() {
+            Some(word) => head.extend_from_slice(&word),
+            None => {
+                // The offset counts from the start of the values, not from
+                // a selector.
+                let offset = U256::from_u64((head_len + tail.len()) as u64);
+                head.extend_from_slice(offset.as_bytes());
+                tail.extend(arg.tail());
+            }
+        }
+    }
+    head.extend(tail);
+    head
 }
 
 /// Builds calldata from a four-byte selector (`0x…`) and one word (`0x…`, 64
@@ -532,11 +604,66 @@ mod tests {
         assert!(Function::parse("totalSupply()").is_ok());
     }
 
+    /// Limit Break's transfer validator (`0x721c008f…`) on Robinhood Chain:
+    /// this layout, sent from an account that does not own list 0, reverted
+    /// with `CallerDoesNotOwnList()` on 2026-12-13 — the contract decoded the
+    /// arguments and got as far as the owner check.
+    #[test]
+    fn narrow_uints_and_an_address_array_encode_as_solidity_lays_them_out() {
+        let call = Function::parse("addAccountsToList(uint48,uint8,address[])").unwrap();
+        assert_eq!(hex::encode(&call.selector()), "66e8304a");
+        let raffle = Address::parse("0x4f162E43cDdF34Ac46cD3D5eA35176c1612AdBd8").unwrap();
+        let data = call
+            .encode(&[
+                AbiValue::Uint(U256::from_u64(0)),
+                AbiValue::Uint(U256::from_u64(1)),
+                AbiValue::AddressArray(vec![raffle]),
+            ])
+            .unwrap();
+        let expected = format!(
+            "0x66e8304a{:0>64}{:0>64}{:0>64}{:0>64}{:0>64}",
+            "0", "1", "60", "1", "4f162e43cddf34ac46cd3d5ea35176c1612adbd8",
+        );
+        assert_eq!(data.as_str(), expected);
+    }
+
+    #[test]
+    fn a_number_wider_than_its_parameter_is_refused() {
+        let call = Function::parse("f(uint8)").unwrap();
+        assert!(call.encode(&[AbiValue::Uint(U256::from_u64(255))]).is_ok());
+        assert_eq!(
+            call.encode(&[AbiValue::Uint(U256::from_u64(256))])
+                .unwrap_err(),
+            AbiError::TooWide {
+                index: 0,
+                expected: "uint8".into()
+            }
+        );
+    }
+
+    #[test]
+    fn only_widths_solidity_has_are_uints() {
+        for bad in ["uint0", "uint7", "uint264", "uint08", "uintx"] {
+            assert_eq!(
+                Function::parse(&format!("f({bad})")).unwrap_err(),
+                AbiError::UnsupportedType(bad.into()),
+                "{bad}"
+            );
+        }
+        assert!(Function::parse("f(uint48,uint8,uint160)").is_ok());
+    }
+
     #[test]
     fn a_string_return_decodes() {
         let text = hex::encode(b"ipfs://bafy/1.json");
         let data = HexData::new(format!("0x{:0>64}{:0>64}{text:0<64}", "20", "12")).unwrap();
         assert_eq!(string(&data).unwrap(), "ipfs://bafy/1.json");
+    }
+
+    #[test]
+    fn an_encoded_string_is_what_a_string_return_decodes_from() {
+        let encoded = HexData::from_bytes(&encode(&[AbiValue::String("ipfs://bafy/".into())]));
+        assert_eq!(string(&encoded).unwrap(), "ipfs://bafy/");
     }
 
     #[test]
