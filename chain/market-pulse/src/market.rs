@@ -42,6 +42,20 @@
 //!
 //! Envelopes carry no listing expiry, so a stream ask lingers until the token moves or a REST
 //! check clears it; an ask the REST check supplied lapses at its own end.
+//!
+//! # The full pass
+//!
+//! The floor check only clears phantoms cheaper than the real floor, and the stream is only
+//! heard while a host follows the collection — so a listing cancelled, re-priced or expired
+//! while nobody watched stays in the book above the floor indefinitely. (Syndicate's book,
+//! measured against OpenSea: 65 such phantoms in 354, four of them under the real floor.)
+//!
+//! The host walks the marketplace's whole book from time to time
+//! ([`CollectionMarket::ingest_rest_listings`], page by page), which adds and re-prices; every
+//! ask carries when anything last said it was live. A walk that reached the end of the book
+//! then calls [`CollectionMarket::sweep_unseen`], which closes every ask not seen since the
+//! walk began: the walk did not name it, and nor has the stream since. An ask placed while the
+//! walk was out is newer than it, and stays.
 
 use std::collections::VecDeque;
 
@@ -89,6 +103,15 @@ pub struct RestListing {
     pub price: Price,
     /// When it lapses, unix seconds, where the marketplace says.
     pub ends_at: Option<u64>,
+}
+
+/// What [`CollectionMarket::sweep_unseen`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Swept {
+    /// Asks closed: listed when the pass began, and not named by it.
+    pub closed: u32,
+    /// The stats, when the sweep moved them (a phantom floor gone, most often).
+    pub stats: Option<PulseDelta>,
 }
 
 /// A live ask as a reader maps it — the ownership worker's browse book.
@@ -209,7 +232,7 @@ impl CollectionMarket {
     /// Applies a REST check of the floor — see the module docs for why REST wins. The stats
     /// when they changed.
     pub fn check_floor(&mut self, found: RestFloor, now: u64) -> Option<PulseDelta> {
-        self.apply_rest(found);
+        self.apply_rest(found, now);
         self.restat(now)
     }
 
@@ -238,16 +261,16 @@ impl CollectionMarket {
             .collect()
     }
 
-    /// Merges a page of marketplace listings into the book.
+    /// Merges a page of marketplace listings into the book, read at `now`.
     ///
     /// Adds what the book does not hold and replaces an order it does (its price
-    /// or expiry moved). Nothing is removed: closures are the stream's, and a page
-    /// is not a statement about what is absent. The caller must be following the
-    /// collection, so a listing withdrawn after the page is read still arrives as
-    /// a cancellation.
+    /// or expiry moved), and marks every ask the page names as seen at `now`.
+    /// Nothing is removed: one page is not a statement about what is absent. A
+    /// pass that walked the whole book is, and says so with
+    /// [`Self::sweep_unseen`].
     ///
     /// Returns how many asks were added or changed.
-    pub fn ingest_rest_listings(&mut self, listings: &[RestListing]) -> u32 {
+    pub fn ingest_rest_listings(&mut self, listings: &[RestListing], now: u64) -> u32 {
         let mut touched = 0;
         for listing in listings {
             let ask = Ask {
@@ -256,13 +279,14 @@ impl CollectionMarket {
                 price: listing.price.clone(),
                 source: FloorSource::Rest,
                 ends_at: listing.ends_at,
+                seen_at: now,
             };
             match self.asks.iter_mut().find(|held| held.order == ask.order) {
-                Some(held) if *held != ask => {
+                Some(held) if !held.same_terms(&ask) => {
                     *held = ask;
                     touched += 1;
                 }
-                Some(_) => {}
+                Some(held) => held.seen_at = held.seen_at.max(now),
                 None => {
                     self.asks.push(ask);
                     touched += 1;
@@ -271,6 +295,36 @@ impl CollectionMarket {
         }
         self.bound_asks();
         touched
+    }
+
+    /// Closes what a complete REST pass, begun at `pass_started`, did not name.
+    ///
+    /// The stream has no replay: a listing cancelled, re-priced away or expired
+    /// while nobody followed the collection is never closed by it, and the floor
+    /// check only clears what is cheaper than the real floor. A pass that walked
+    /// the marketplace's whole book is the one statement of what is absent, so an
+    /// ask it did not name — and that nothing has said is live since the pass
+    /// began — is gone. An ask the stream placed or re-priced while the pass was
+    /// out is newer than the pass and stays.
+    ///
+    /// Only for a pass that reached the end of the book: one cut short (a page
+    /// cap, a failure) has not seen everything, and must not sweep.
+    ///
+    /// A pass that leaves no native ask has found the book empty, as a REST check
+    /// finding nothing does. The stats move to `now`, as after a floor check.
+    pub fn sweep_unseen(&mut self, pass_started: u64, now: u64) -> Swept {
+        let before = self.asks.len() + self.parked.len();
+        self.asks.retain(|ask| ask.seen_at >= pass_started);
+        self.parked.retain(|ask| ask.seen_at >= pass_started);
+        if !self.asks.iter().any(Ask::is_native) {
+            self.emptiness = Emptiness::Checked;
+        }
+        let closed =
+            u32::try_from(before - self.asks.len() - self.parked.len()).unwrap_or(u32::MAX);
+        Swept {
+            closed,
+            stats: self.restat(now),
+        }
     }
 
     /// Estimates the floor over the stretch before the host recorded one, from the
@@ -410,7 +464,7 @@ impl CollectionMarket {
         }
     }
 
-    fn apply_rest(&mut self, found: RestFloor) {
+    fn apply_rest(&mut self, found: RestFloor, now: u64) {
         match found {
             RestFloor::Empty => {
                 self.asks.retain(|ask| !ask.is_native());
@@ -432,6 +486,7 @@ impl CollectionMarket {
                     price,
                     source: FloorSource::Rest,
                     ends_at,
+                    seen_at: now,
                 });
                 self.bound_asks();
             }
@@ -470,6 +525,7 @@ impl CollectionMarket {
                     price: price.clone(),
                     source: FloorSource::Stream,
                     ends_at: None,
+                    seen_at: event.occurred_at,
                 });
                 self.bound_asks();
             }
@@ -478,6 +534,7 @@ impl CollectionMarket {
                 if let Some(ask) = self.asks.iter_mut().find(|ask| ask.order == order.id) {
                     ask.price = price.clone();
                     ask.source = FloorSource::Stream;
+                    ask.seen_at = ask.seen_at.max(event.occurred_at);
                 }
             }
             MarketEvent::Invalidated { order } => {
@@ -613,9 +670,24 @@ struct Ask {
     /// When it lapses, unix seconds. Only a REST check says.
     #[serde(default)]
     ends_at: Option<u64>,
+    /// When anything last said it was live, unix seconds: the stream placing or re-pricing
+    /// it, a REST page or check naming it. What [`CollectionMarket::sweep_unseen`] reads
+    /// to tell an ask a full pass missed from one placed while the pass was out. Zero in a
+    /// book written before the sweep, so its first full pass sweeps what it does not name.
+    #[serde(default)]
+    seen_at: u64,
 }
 
 impl Ask {
+    /// Whether two asks state the same terms — everything but when they were seen.
+    fn same_terms(&self, other: &Ask) -> bool {
+        self.order == other.order
+            && self.token == other.token
+            && self.price == other.price
+            && self.source == other.source
+            && self.ends_at == other.ends_at
+    }
+
     fn is_native(&self) -> bool {
         self.price.currency == Currency::Native
     }
@@ -818,16 +890,19 @@ pub(crate) mod tests {
     fn rest_listings_add_to_the_book_and_a_later_page_replaces_their_order() {
         let mut market = market();
         let first = rest_listing("7", "0xaa", 1_000, None);
-        assert_eq!(market.ingest_rest_listings(&[first.clone()]), 1);
+        assert_eq!(
+            market.ingest_rest_listings(std::slice::from_ref(&first), NOW),
+            1
+        );
         assert_eq!(market.live_asks(NOW).len(), 1);
         assert_eq!(
-            market.ingest_rest_listings(&[first]),
+            market.ingest_rest_listings(&[first], NOW),
             0,
             "the same order is not touched twice"
         );
 
         let repriced = rest_listing("7", "0xaa", 2_000, Some(NOW + 60));
-        assert_eq!(market.ingest_rest_listings(&[repriced]), 1);
+        assert_eq!(market.ingest_rest_listings(&[repriced], NOW), 1);
         let asks = market.live_asks(NOW);
         assert_eq!(asks[0].price, eth(2_000));
         assert_eq!(asks[0].ends_at, Some(NOW + 60));
@@ -837,8 +912,50 @@ pub(crate) mod tests {
     #[test]
     fn live_asks_skip_a_rest_listing_that_has_lapsed() {
         let mut market = market();
-        market.ingest_rest_listings(&[rest_listing("7", "0xaa", 1_000, Some(NOW - 1))]);
+        market.ingest_rest_listings(&[rest_listing("7", "0xaa", 1_000, Some(NOW - 1))], NOW);
         assert!(market.live_asks(NOW).is_empty());
+    }
+
+    #[test]
+    fn a_complete_pass_closes_what_it_did_not_name_and_keeps_what_is_newer() {
+        // Syndicate's case: listings cancelled while nobody followed the collection
+        // linger as phantoms, the cheapest of them a false floor. A complete pass
+        // that does not name them closes them; one the stream placed while the pass
+        // was out stays.
+        let mut market = market();
+        market.ingest_rest_listings(
+            &[
+                rest_listing("1", "0xphantom", 500, None),
+                rest_listing("2", "0xkept", 1_000, None),
+            ],
+            NOW - 3_600,
+        );
+        let started = NOW;
+        market.ingest_rest_listings(&[rest_listing("2", "0xkept", 1_000, None)], started);
+        market.ingest(&[listed_at("3", "0xnew", 800, started + 5)], started + 5);
+
+        let swept = market.sweep_unseen(started, started + 10);
+        assert_eq!(swept.closed, 1);
+        assert!(swept.stats.is_some(), "the floor moved, so the stats did");
+        let mut orders: Vec<String> = market
+            .live_asks(NOW)
+            .into_iter()
+            .map(|ask| ask.order)
+            .collect();
+        orders.sort();
+        assert_eq!(orders, ["0xkept", "0xnew"]);
+        assert!(
+            matches!(stats(&market).floor, Floor::Listed { ref price, .. } if *price == eth(800)),
+            "the phantom no longer sets the floor"
+        );
+    }
+
+    #[test]
+    fn a_complete_pass_that_names_nothing_finds_the_book_empty() {
+        let mut market = market();
+        market.ingest_rest_listings(&[rest_listing("1", "0xgone", 500, None)], NOW - 60);
+        assert_eq!(market.sweep_unseen(NOW, NOW).closed, 1);
+        assert_eq!(stats(&market).floor, Floor::Empty);
     }
 
     #[test]

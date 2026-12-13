@@ -139,12 +139,18 @@ pub fn classify_field(name: &str) -> Option<FieldClass> {
 
 /// Whether a field should appear in the collection-ownership trait set:
 /// unknown fields (visual traits) and surfaced facets (rarity/tier) only.
+///
+/// A nested category (`Gear / Body`) is judged segment by segment: a group
+/// named like an envelope or provenance field, or such a field inside a
+/// group, is not a trait, exactly as it is not at the top level.
 pub(crate) fn trait_eligible(name: &str) -> bool {
-    match classify_field(name) {
-        None => true,
-        Some(FieldClass::Facet { surface }) => surface,
-        Some(FieldClass::Envelope | FieldClass::Provenance) => false,
-    }
+    crate::trait_path(name)
+        .into_iter()
+        .all(|segment| match classify_field(segment) {
+            None => true,
+            Some(FieldClass::Facet { surface }) => surface,
+            Some(FieldClass::Envelope | FieldClass::Provenance) => false,
+        })
 }
 
 /// The common metadata envelope. Typed fields are parsed once; every
@@ -542,9 +548,7 @@ fn extract_slot(shape: SlotShape, value: &serde_json::Value) -> Traits {
     match shape {
         SlotShape::Map => {
             if let Some(map) = value.as_object() {
-                for (key, val) in map {
-                    insert_if_present(&mut traits, key.clone(), val);
-                }
+                insert_group(&mut traits, None, map, 0);
             }
         }
         SlotShape::Codified => {
@@ -564,9 +568,7 @@ fn extract_slot(shape: SlotShape, value: &serde_json::Value) -> Traits {
         SlotShape::ObjectArray => {
             for item in value.as_array().into_iter().flatten() {
                 if let Some(obj) = item.as_object() {
-                    for (key, val) in obj {
-                        insert_if_present(&mut traits, key.clone(), val);
-                    }
+                    insert_group(&mut traits, None, obj, 0);
                 }
             }
         }
@@ -583,6 +585,37 @@ fn extract_slot(shape: SlotShape, value: &serde_json::Value) -> Traits {
         }
     }
     traits
+}
+
+/// A trait slot's map (or a group inside it), entry by entry: a value goes
+/// in under its key, prefixed by the groups it sits in; a map that is not a
+/// `{trait, alteration}` value is a group, followed down to
+/// [`crate::TRAIT_PATH_MAX_DEPTH`] (`"Gear": {"Body": "Elemental Armor"}` is
+/// `Gear / Body`). An empty group adds nothing.
+///
+/// Only inside a structured slot: the slot is where the minter said "these
+/// are the traits", so a map in it is part of the trait set. A top-level map
+/// outside one (a `socials` block, a royalty split) stays out, as before.
+fn insert_group(
+    traits: &mut Traits,
+    parent: Option<&str>,
+    map: &serde_json::Map<String, serde_json::Value>,
+    depth: usize,
+) {
+    for (key, val) in map {
+        let key = match parent {
+            Some(parent) => crate::nested_trait_key(parent, key),
+            None => key.clone(),
+        };
+        match val {
+            serde_json::Value::Object(group)
+                if trait_pair(group).is_none() && depth < crate::TRAIT_PATH_MAX_DEPTH =>
+            {
+                insert_group(traits, Some(&key), group, depth + 1);
+            }
+            _ => insert_if_present(traits, key, val),
+        }
+    }
 }
 
 /// Every flat top-level field as a candidate trait. The registry filter

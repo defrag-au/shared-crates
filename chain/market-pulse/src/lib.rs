@@ -49,7 +49,9 @@ pub use feed::{Admitted, Change, Feed, FeedLimits, PulseView};
 pub use interest::{
     INTEREST_PATH, Interest, InterestReply, LEASE_RENEW_SECS, LEASE_TTL_SECS, MAX_LEASE_SECS,
 };
-pub use market::{CollectionMarket, EstimateError, LiveAsk, MarketIngest, RestFloor, RestListing};
+pub use market::{
+    CollectionMarket, EstimateError, LiveAsk, MarketIngest, RestFloor, RestListing, Swept,
+};
 pub use record::{
     FOLLOW_LAPSE_SECS, Following, MARKET_BATCH_PATH, MARKET_ONBOARD_PATH, MARKET_PULSE_PATH,
     MarketBatch, MarketBatchReply, SaleRecord, sale_record,

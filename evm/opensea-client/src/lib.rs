@@ -39,8 +39,10 @@
 //! NFT pages answer `401`. [`OpenseaClient::without_key`] exists for that public
 //! subset — it is not a way to avoid the key for the rest.
 
+mod drops;
 mod types;
 
+pub use drops::*;
 pub use types::*;
 
 use std::time::Duration;
