@@ -6,6 +6,9 @@ edition.workspace = true
 description = "Read an EVM chain over JSON-RPC — ERC-721 ownership and transfers, and ERC-4906 metadata logs"
 
 [dependencies]
+# The values, the ABI and the `Transfer` decoder — re-exported, so callers name
+# them from here as before.
+evm-core = { workspace = true }
 http-client = { path = "../../http-client" }
 # Chain identity, so a reader says which chain it read rather than leaving the
 # caller to pair a URL with an id. Pure serde, no runtime.

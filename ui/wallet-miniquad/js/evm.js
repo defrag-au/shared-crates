@@ -10,11 +10,12 @@
 //
 // Surface: list, connect (prompting or silent), chain id, switch chain, icon,
 // disconnect, events (accounts and chain changed), a recheck that reports
-// like an event, cancel, poll.
+// like an event, sign, send a transaction, call, read a receipt, cancel, poll.
 //
 // Plugin version 2: adds `evm_switch_chain`. Version 3: adds `evm_recheck`.
 // Version 4: adds `evm_personal_sign`. Version 5: adds
-// `evm_sign_typed_data`.
+// `evm_sign_typed_data`. Version 6: adds `evm_send_transaction`, `evm_call`
+// and `evm_receipt`.
 
 (function () {
     let nextReqId = 1;
@@ -248,6 +249,54 @@
         return id;
     }
 
+    // One provider request on the connected wallet, settled into `pending`:
+    // `data` is the result as a string — a JSON value when `json` is set, so a
+    // receipt (an object, or `null` before it is mined) survives the trip.
+    function providerRequest(method, params, json) {
+        const id = nextReqId++;
+        pending.set(id, { status: 'pending' });
+        if (!current) {
+            fail(id, 'no wallet connected');
+            return id;
+        }
+        current.request({ method: method, params: params })
+            .then(function (result) {
+                if (!pending.has(id)) return;
+                pending.set(id, { status: 'ok', data: json ? JSON.stringify(result === undefined ? null : result) : String(result) });
+            })
+            .catch(function (err) {
+                if (!pending.has(id)) return;
+                const f = failure_of(err);
+                fail(id, f.message, f.kind);
+            });
+        return id;
+    }
+
+    // EIP-1193 `eth_sendTransaction` by the connected wallet. `request` is the
+    // JSON `{ from, to, data, value? }`, as evm-core's TransactionRequest
+    // writes it; the wallet prices gas itself. On ok, `data` is the
+    // transaction hash; a reader refusing is `declined`.
+    function evm_send_transaction(request_handle) {
+        const request = JSON.parse(consume_js_object(request_handle));
+        return providerRequest('eth_sendTransaction', [request], false);
+    }
+
+    // `eth_call` of `request` (the same JSON) at the latest block, through the
+    // connected wallet's node. With `from` set it is a dry run as that
+    // account. On ok, `data` is the result hex; a revert is a failure whose
+    // message is the node's.
+    function evm_call(request_handle) {
+        const request = JSON.parse(consume_js_object(request_handle));
+        return providerRequest('eth_call', [request, 'latest'], false);
+    }
+
+    // `eth_getTransactionReceipt` of a hash. On ok, `data` is the receipt as
+    // JSON, or `null` while it is not yet mined.
+    function evm_receipt(hash_handle) {
+        const hash = consume_js_object(hash_handle);
+        return providerRequest('eth_getTransactionReceipt', [hash], true);
+    }
+
     // The icon an announcement carries, rasterised to RGBA — as wallet.js
     // does for CIP-30, so an SVG needs no decoder on the Rust side.
     function evm_icon(id_handle, size) {
@@ -354,6 +403,9 @@
         importObject.env.evm_switch_chain = evm_switch_chain;
         importObject.env.evm_personal_sign = evm_personal_sign;
         importObject.env.evm_sign_typed_data = evm_sign_typed_data;
+        importObject.env.evm_send_transaction = evm_send_transaction;
+        importObject.env.evm_call = evm_call;
+        importObject.env.evm_receipt = evm_receipt;
         importObject.env.evm_icon = evm_icon;
         importObject.env.evm_icon_pixels = evm_icon_pixels;
         importObject.env.evm_disconnect = evm_disconnect;
@@ -363,5 +415,5 @@
         importObject.env.evm_poll = evm_poll;
     };
 
-    miniquad_add_plugin({ register_plugin, version: 5, name: 'evm' });
+    miniquad_add_plugin({ register_plugin, version: 6, name: 'evm' });
 })();

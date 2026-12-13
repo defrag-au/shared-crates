@@ -239,6 +239,10 @@ discord-auth = { path = "discord-auth" }
 # and the client drags an HTTP stack.
 discord-message = { path = "discord-message" }
 cardano-tx = { path = "cardano-tx" }
+# EVM values and calls with no runtime — split from `evm-chain-reader` so a
+# macroquad client can encode and check a transaction without the reader's
+# HTTP stack (which brings wasm-bindgen on wasm32).
+evm-core = { path = "evm/evm-core" }
 worker_utils = { path = "worker-utils" }
 # Frame-cost + in-flight-work counters. Pure std, no runtime — so `browser-fetch`
 # can increment a gauge without taking a dependency on any UI framework, and the

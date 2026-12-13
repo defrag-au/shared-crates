@@ -131,6 +131,16 @@ impl U256 {
         hex::to_hex(&self.0)
     }
 
+    /// The JSON-RPC quantity — minimal hex, `0x0` for zero. The spelling a
+    /// transaction's `value` and `gas` take, as opposed to [`U256::encode_word`]'s.
+    pub fn to_quantity(&self) -> String {
+        let digits = hex::encode(&self.0);
+        match digits.trim_start_matches('0') {
+            "" => "0x0".to_owned(),
+            significant => format!("0x{significant}"),
+        }
+    }
+
     /// Wraps a 32-byte word, big-endian. Infallible, because a word is the type.
     pub const fn from_word(word: [u8; WORD_LEN]) -> Self {
         Self(word)
@@ -287,6 +297,19 @@ mod tests {
         let value = U256::decode_word(word).unwrap();
         assert_eq!(value.to_decimal(), "1234");
         assert_eq!(value.encode_word(), word);
+    }
+
+    #[test]
+    fn a_quantity_is_minimal_and_zero_is_0x0() {
+        assert_eq!(U256::ZERO.to_quantity(), "0x0");
+        assert_eq!(U256::from_u64(4663).to_quantity(), "0x1237");
+        // One ether in wei, past u32 and with interior zeros.
+        assert_eq!(
+            U256::from_decimal("1000000000000000000")
+                .unwrap()
+                .to_quantity(),
+            "0xde0b6b3a7640000"
+        );
     }
 
     #[test]

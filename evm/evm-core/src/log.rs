@@ -96,6 +96,11 @@ impl LogTopic {
         Ok(Self(format!("0x{}", hex::encode(&bytes))))
     }
 
+    /// A whole 32-byte word — a hash, or an address already padded to one.
+    pub fn from_word(word: [u8; 32]) -> Self {
+        Self(hex::to_hex(&word))
+    }
+
     /// The word, lower-case, 64 digits.
     pub fn as_str(&self) -> &str {
         &self.0

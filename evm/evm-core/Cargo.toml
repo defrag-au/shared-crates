@@ -1,0 +1,18 @@
+[package]
+name = "evm-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "EVM values and calls with no runtime: addresses, uint256, hex, ABI encoding, selectors, ERC-721 calls, and the prepared owner or holder call a wallet signs"
+
+# Pure on purpose: no HTTP, no async, no wasm-bindgen anywhere in the tree. The
+# same crate is consumed by Cloudflare workers (through `evm-chain-reader`), by
+# native CLIs, and by macroquad clients, where wasm-bindgen cannot run. Check
+# `cargo tree -i wasm-bindgen` before adding a dependency here.
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+# Keccak-256, for function selectors and event topics. RustCrypto, pure Rust.
+sha3 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

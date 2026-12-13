@@ -13,6 +13,7 @@ use crate::address::Address;
 use crate::block::BlockTag;
 use crate::hex::{HexError, Quantity};
 use crate::log::{HexData, Log, LogFilter};
+use evm_core::{Receipt, TransactionRequest, TxHash};
 
 /// The `params` an argument-less method takes — the empty array, not `null`.
 ///
@@ -194,6 +195,26 @@ impl EvmRpcClient {
         self.call("eth_call", (request, block)).await
     }
 
+    /// `eth_call` of a whole request — with its sender, so a dry run of an
+    /// owner-only call is evaluated as the owner. A revert is [`RpcError::Rpc`].
+    pub async fn simulate(
+        &self,
+        request: &TransactionRequest,
+        block: BlockTag,
+    ) -> Result<HexData, RpcError> {
+        self.call("eth_call", (request, block)).await
+    }
+
+    /// `eth_getTransactionReceipt` — `None` until the transaction is mined.
+    pub async fn transaction_receipt(&self, tx: &TxHash) -> Result<Option<Receipt>, RpcError> {
+        match self.call("eth_getTransactionReceipt", (tx,)).await {
+            Ok(receipt) => Ok(Some(receipt)),
+            // The node's `null`: known or not, it is not mined yet.
+            Err(RpcError::Empty) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// `eth_getLogs`.
     ///
     /// Logs come back in block order from every node this has been used against,
@@ -299,6 +320,26 @@ mod tests {
             serde_json::to_string(&params).unwrap(),
             format!(r#"[{{"to":"{to}","data":"0x6352211e"}},"latest"]"#)
         );
+    }
+
+    #[test]
+    fn a_simulation_carries_its_sender() {
+        let to = Address::parse("0x09d540a877a1bd07e4808e54e9de33e634cd5119").unwrap();
+        let owner = Address::parse("0x7b9a5c8113f85d2d4070706c31c421b485aa97ea").unwrap();
+        let request = TransactionRequest::read(to.clone(), HexData::new("0x18160ddd").unwrap())
+            .from(owner.clone());
+        assert_eq!(
+            serde_json::to_string(&(&request, BlockTag::Latest)).unwrap(),
+            format!(r#"[{{"from":"{owner}","to":"{to}","data":"0x18160ddd"}},"latest"]"#)
+        );
+    }
+
+    #[test]
+    fn a_receipt_that_is_not_there_yet_is_empty_not_an_error() {
+        assert!(matches!(
+            parse_response::<Receipt>(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).unwrap_err(),
+            RpcError::Empty
+        ));
     }
 
     #[test]

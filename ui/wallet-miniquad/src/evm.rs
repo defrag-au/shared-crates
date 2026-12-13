@@ -12,6 +12,8 @@
 //! The page loads [`crate::EVM_PLUGIN_JS`] (`evm.js`) beside `wallet.js`. Native
 //! builds get stubs: no wallets, and every request fails with "web-only".
 
+use chains::EvmChainParams;
+use evm_core::{Receipt, TransactionRequest, TxHash};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::{FailureKind, PollResultDetailed, ReqId};
@@ -89,6 +91,25 @@ fn sign_typed_data_json(typed_data_json: &str, address: &str) -> String {
 }
 
 impl ChainTarget {
+    /// A chain `chains` has parameters for: switched to, and offered to a
+    /// wallet that does not know it. The one place a target is built from, so
+    /// the endpoints a wallet is given are the ones every other caller reads.
+    pub fn of(params: &EvmChainParams) -> Self {
+        Self {
+            chain_id: params.chain.chain_id(),
+            add: Some(AddChain {
+                chain_name: params.name().to_string(),
+                rpc_urls: params.rpc_urls.iter().map(|url| url.to_string()).collect(),
+                native_currency: NativeCurrency {
+                    name: params.currency.name.to_string(),
+                    symbol: params.currency.symbol.to_string(),
+                    decimals: params.currency.decimals,
+                },
+                block_explorer_urls: vec![params.explorer.to_string()],
+            }),
+        }
+    }
+
     /// The request the plugin reads: the id as EIP-1193's `0x…` hex.
     fn request_json(&self) -> String {
         serde_json::to_string(&SwitchRequest {
@@ -122,6 +143,22 @@ pub struct EvmChanges {
     pub chain: Option<String>,
 }
 
+/// What `evm_send_transaction` and `evm_call` are sent.
+fn transaction_json(request: &TransactionRequest) -> String {
+    serde_json::to_string(request).unwrap_or_default()
+}
+
+/// A [`send_transaction`]'s answer: the hash the wallet returned.
+pub fn parse_tx_hash(data: &str) -> Result<TxHash, evm_core::TxHashError> {
+    TxHash::parse(data)
+}
+
+/// A [`transaction_receipt`]'s answer: the receipt, or `None` while the
+/// transaction is not yet mined.
+pub fn parse_receipt(data: &str) -> Result<Option<Receipt>, serde_json::Error> {
+    serde_json::from_str(data)
+}
+
 /// An EIP-155 chain id from `eth_chainId`'s `0x…` hex. `None` for anything
 /// else, rather than a guess.
 pub fn parse_chain_id(hex: &str) -> Option<u64> {
@@ -142,8 +179,9 @@ fn icon_len_ok(rgba: &[u8], size: u16) -> bool {
 mod imp {
     use super::{
         ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId, icon_len_ok,
-        personal_sign_json, sign_typed_data_json,
+        personal_sign_json, sign_typed_data_json, transaction_json,
     };
+    use evm_core::{TransactionRequest, TxHash};
     use sapp_jsutils::JsObject;
 
     #[link(wasm_import_module = "env")]
@@ -154,6 +192,9 @@ mod imp {
         fn evm_switch_chain(request: JsObject) -> i32;
         fn evm_personal_sign(request: JsObject) -> i32;
         fn evm_sign_typed_data(request: JsObject) -> i32;
+        fn evm_send_transaction(request: JsObject) -> i32;
+        fn evm_call(request: JsObject) -> i32;
+        fn evm_receipt(hash: JsObject) -> i32;
         fn evm_icon(id: JsObject, size: u32) -> i32;
         fn evm_icon_pixels(req: i32) -> JsObject;
         fn evm_disconnect();
@@ -210,6 +251,28 @@ mod imp {
         ReqId(unsafe { evm_sign_typed_data(JsObject::string(&json)) })
     }
 
+    /// EIP-1193 `eth_sendTransaction` of `request` through the connected
+    /// wallet, which prices the gas. On ok, `data` is the transaction hash
+    /// ([`super::parse_tx_hash`]); a reader refusing is `Declined`.
+    pub fn send_transaction(request: &TransactionRequest) -> ReqId {
+        let json = transaction_json(request);
+        ReqId(unsafe { evm_send_transaction(JsObject::string(&json)) })
+    }
+
+    /// `eth_call` of `request` at the latest block, through the connected
+    /// wallet's node — a dry run as `request.from` when it is set. On ok,
+    /// `data` is the result hex; a revert is `Failed` with the node's message.
+    pub fn call(request: &TransactionRequest) -> ReqId {
+        let json = transaction_json(request);
+        ReqId(unsafe { evm_call(JsObject::string(&json)) })
+    }
+
+    /// `eth_getTransactionReceipt` of `tx`. On ok, `data` is the receipt's
+    /// JSON, `null` while it is not yet mined ([`super::parse_receipt`]).
+    pub fn transaction_receipt(tx: &TxHash) -> ReqId {
+        ReqId(unsafe { evm_receipt(JsObject::string(tx.as_str())) })
+    }
+
     pub fn icon(id: &str, size: u16) -> ReqId {
         ReqId(unsafe { evm_icon(JsObject::string(id), u32::from(size)) })
     }
@@ -253,11 +316,24 @@ mod imp {
 mod imp {
     use super::{
         ChainTarget, EvmChanges, EvmWallet, FailureKind, PollResultDetailed, ReqId,
-        personal_sign_json, sign_typed_data_json,
+        personal_sign_json, sign_typed_data_json, transaction_json,
     };
+    use evm_core::{TransactionRequest, TxHash};
 
     pub fn list_wallets() -> Vec<EvmWallet> {
         Vec::new()
+    }
+    pub fn send_transaction(request: &TransactionRequest) -> ReqId {
+        // Built natively too, so the request's shape is checked off the web.
+        let _ = transaction_json(request);
+        ReqId(0)
+    }
+    pub fn call(request: &TransactionRequest) -> ReqId {
+        let _ = transaction_json(request);
+        ReqId(0)
+    }
+    pub fn transaction_receipt(_tx: &TxHash) -> ReqId {
+        ReqId(0)
     }
     pub fn personal_sign(message_hex: &str, address: &str) -> ReqId {
         // Built natively too, so the request's shape is checked off the web.
@@ -302,13 +378,14 @@ mod imp {
 
 pub use imp::*;
 
-/// Plugin version handshake for `evm.js`, which declares `version: 5`.
+/// Plugin version handshake for `evm.js`, which declares `version: 6`.
 /// Bumped 1 → 2 with `switch_chain`, 2 → 3 with `recheck`, 3 → 4 with
-/// `personal_sign`, 4 → 5 with `sign_typed_data`.
+/// `personal_sign`, 4 → 5 with `sign_typed_data`, 5 → 6 with
+/// `send_transaction`, `call` and `transaction_receipt`.
 #[cfg(target_arch = "wasm32")]
 #[unsafe(no_mangle)]
 extern "C" fn evm_crate_version() -> u32 {
-    5
+    6
 }
 
 #[cfg(test)]
@@ -343,6 +420,51 @@ mod tests {
         assert_eq!(
             switch_only.request_json(),
             r#"{"chainId":"0x1","add":null}"#
+        );
+    }
+
+    #[test]
+    fn a_target_built_from_chains_parameters_offers_them_to_the_wallet() {
+        let params = chains::EvmChain::Robinhood.params().unwrap();
+        let target = ChainTarget::of(params);
+        assert_eq!(target.chain_id, 4663);
+        let add = target.add.expect("offered to add");
+        assert_eq!(add.chain_name, "Robinhood Chain");
+        assert_eq!(add.rpc_urls[0], "https://rpc.mainnet.chain.robinhood.com");
+        assert_eq!(
+            add.block_explorer_urls,
+            vec!["https://robinhoodchain.blockscout.com".to_string()]
+        );
+    }
+
+    /// The plugin hands the object straight to the wallet, so it must be
+    /// EIP-1193's own field names.
+    #[test]
+    fn a_transaction_is_written_as_the_plugin_hands_it_to_the_wallet() {
+        let to = evm_core::Address::parse("0x09d540a877a1bd07e4808e54e9de33e634cd5119").unwrap();
+        let from = evm_core::Address::parse("0x7b9a5c8113f85d2d4070706c31c421b485aa97ea").unwrap();
+        let request =
+            TransactionRequest::read(to.clone(), evm_core::HexData::new("0x42842e0e").unwrap())
+                .from(from.clone());
+        assert_eq!(
+            transaction_json(&request),
+            format!(r#"{{"from":"{from}","to":"{to}","data":"0x42842e0e"}}"#)
+        );
+    }
+
+    #[test]
+    fn a_receipt_reads_as_the_plugin_writes_it() {
+        assert_eq!(parse_receipt("null").unwrap(), None);
+        let hash = format!("0x{}", "22".repeat(32));
+        let mined = parse_receipt(&format!(
+            r#"{{"transactionHash":"{hash}","status":"0x1","blockNumber":"0x5"}}"#
+        ))
+        .unwrap()
+        .expect("mined");
+        assert_eq!(mined.outcome(), evm_core::ReceiptStatus::Succeeded);
+        assert_eq!(
+            parse_tx_hash(&format!("\"{hash}\"")).unwrap().as_str(),
+            hash
         );
     }
 

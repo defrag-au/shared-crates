@@ -316,7 +316,87 @@ impl EvmChain {
             Self::Id(_) => None,
         }
     }
+
+    /// What a wallet needs to add the chain and a page needs to reach it — its
+    /// currency, public RPC endpoints and explorer — where they have been
+    /// sourced. `None` is "not written down yet", never a guess: Ethereum has
+    /// an id and a name here, but nobody has needed its endpoints.
+    pub const fn params(self) -> Option<&'static EvmChainParams> {
+        match self {
+            Self::Robinhood => Some(&ROBINHOOD),
+            Self::Ethereum | Self::Id(_) => None,
+        }
+    }
 }
+
+/// A chain's native currency, as EIP-3085 describes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeCurrency {
+    pub name: &'static str,
+    pub symbol: &'static str,
+    pub decimals: u8,
+}
+
+/// The parameters of a named EVM chain: what `wallet_addEthereumChain` is
+/// offered, what a page reads the chain through, and where a transaction is
+/// shown.
+///
+/// One copy, so a wallet flow, a signing page and a release tool cannot
+/// disagree about which endpoint a chain answers on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvmChainParams {
+    pub chain: EvmChain,
+    pub currency: NativeCurrency,
+    /// Public JSON-RPC endpoints, preferred first.
+    pub rpc_urls: &'static [&'static str],
+    /// The block explorer's root, no trailing slash.
+    pub explorer: &'static str,
+}
+
+impl EvmChainParams {
+    /// The registry's name for the chain.
+    pub const fn name(&self) -> &'static str {
+        match self.chain.name() {
+            Some(name) => name,
+            None => "",
+        }
+    }
+
+    /// The preferred public endpoint.
+    pub const fn rpc_url(&self) -> &'static str {
+        self.rpc_urls[0]
+    }
+
+    /// A transaction on the explorer.
+    pub fn tx_url(&self, hash: &str) -> String {
+        format!("{}/tx/{hash}", self.explorer)
+    }
+
+    /// An account or a contract on the explorer.
+    pub fn address_url(&self, address: &str) -> String {
+        format!("{}/address/{address}", self.explorer)
+    }
+}
+
+/// Robinhood Chain. Every value sourced, not remembered: the name, the native
+/// currency and the explorer from the community registry
+/// (`ethereum-lists/chains`, `eip155-4663.json`), read 2026-10-29; both RPC
+/// endpoints answered `eth_chainId` with `0x1237` that day, and the explorer
+/// answered too. Should one stop answering, the registry is where its
+/// replacement is found and `eth_chainId` is the check.
+const ROBINHOOD: EvmChainParams = EvmChainParams {
+    chain: EvmChain::Robinhood,
+    currency: NativeCurrency {
+        name: "Ether",
+        symbol: "ETH",
+        decimals: 18,
+    },
+    rpc_urls: &[
+        "https://rpc.mainnet.chain.robinhood.com",
+        "https://robinhood-rpc.publicnode.com",
+    ],
+    explorer: "https://robinhoodchain.blockscout.com",
+};
 
 /// The Midnight networks this workspace names.
 ///
@@ -1260,6 +1340,28 @@ mod tests {
             ChainRef::from_str("eip155:4663").unwrap().as_caip2(),
             "eip155:4663"
         );
+    }
+
+    #[test]
+    fn robinhoods_parameters_name_the_chain_and_reach_it() {
+        let params = EvmChain::Robinhood
+            .params()
+            .expect("robinhood is written down");
+        assert_eq!(params.chain, EvmChain::Robinhood);
+        assert_eq!(params.name(), "Robinhood Chain");
+        assert_eq!(params.rpc_url(), "https://rpc.mainnet.chain.robinhood.com");
+        assert_eq!(params.currency.decimals, 18);
+        assert_eq!(
+            params.tx_url("0xab"),
+            "https://robinhoodchain.blockscout.com/tx/0xab"
+        );
+        assert!(!params.explorer.ends_with('/'));
+    }
+
+    #[test]
+    fn a_chain_with_no_sourced_parameters_has_none() {
+        assert!(EvmChain::Ethereum.params().is_none());
+        assert!(EvmChain::Id(8453).params().is_none());
     }
 
     #[test]

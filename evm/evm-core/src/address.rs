@@ -109,6 +109,19 @@ impl Address {
         format!("0x{}{}", "0".repeat(64 - ADDRESS_DIGITS), &self.0[2..])
     }
 
+    /// The address as an ABI word's bytes — twelve zero bytes, then its twenty.
+    pub fn to_word(&self) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        // Validated on the way in, so the decode cannot fail and is always
+        // twenty bytes; the guard keeps that a fact here rather than a panic.
+        if let Ok(bytes) = hex::decode(&self.0)
+            && bytes.len() == ADDRESS_LEN
+        {
+            word[32 - ADDRESS_LEN..].copy_from_slice(&bytes);
+        }
+        word
+    }
+
     /// The lower-case, `0x`-prefixed form.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -194,6 +207,12 @@ mod tests {
             Address::parse(MADJACKET).unwrap().encode_word(),
             format!("0x{}{}", "0".repeat(24), &MADJACKET[2..])
         );
+    }
+
+    #[test]
+    fn an_addresss_word_bytes_agree_with_its_word_string() {
+        let address = Address::parse(MADJACKET).unwrap();
+        assert_eq!(hex::to_hex(&address.to_word()), address.encode_word());
     }
 
     #[test]

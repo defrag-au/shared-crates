@@ -2097,11 +2097,21 @@ name = "evm-chain-reader"
 version = "0.1.0"
 dependencies = [
  "chains",
+ "evm-core",
  "http-client",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "evm-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha3",
 ]
 
 [[package]]
@@ -8731,6 +8741,8 @@ dependencies = [
 name = "wallet-miniquad"
 version = "0.1.0"
 dependencies = [
+ "chains",
+ "evm-core",
  "miniquad-platform",
  "pallas-addresses",
  "pallas-codec",
