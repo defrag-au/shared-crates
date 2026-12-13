@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
 use crate::hex::{self, HexError, Quantity};
-use crate::log::HexData;
+use crate::log::{HexData, Log};
 use crate::uint256::{U256, U256Error};
 
 /// An amount of the chain's native currency in wei, written as a JSON-RPC
@@ -146,6 +146,11 @@ pub struct Receipt {
     /// `0x1` success, `0x0` reverted. Absent only before Byzantium.
     #[serde(default)]
     pub status: Option<Quantity>,
+    /// What the transaction emitted — an ERC-721 transfer's `Transfer` logs,
+    /// read straight from here rather than from a block-range log query. Empty
+    /// where an answer leaves them out (a wallet's batch-status receipt may).
+    #[serde(default)]
+    pub logs: Vec<Log>,
 }
 
 /// How a mined transaction ended.

@@ -6472,6 +6472,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reveal-core"
+version = "0.1.0"
+dependencies = [
+ "evm-core",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
