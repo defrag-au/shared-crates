@@ -28,7 +28,9 @@ members = [
     "openai-client",
     "perf-probe",
     "pinata",
-    "ipfs-cid",
+    # Where published content lives and how it is addressed: IPFS CIDs
+    # (worked out from the bytes), Arweave ids, and a location URI over both.
+    "storage-core",
     # Query-plan guards for SQLite-backed stores. Dev-only in consumers, so
     # `rusqlite` never reaches a wasm graph.
     "db-plans",
@@ -40,6 +42,9 @@ members = [
     "worker-stack",
     "worker-utils",
     "asset-rarity",
+    # A verifiable random draw from a public seed (`fair-draw/v1`): the
+    # shuffle `reveal/v1` and anything else that must prove its randomness use.
+    "fair-draw",
     # Games: replay verification and lockstep rooms. The macroquad game layer
     # now lives in `macroquad-kit`; the pure game crates stay here.
     "gaming/*",
@@ -243,6 +248,8 @@ cardano-tx = { path = "cardano-tx" }
 # macroquad client can encode and check a transaction without the reader's
 # HTTP stack (which brings wasm-bindgen on wasm32).
 evm-core = { path = "evm/evm-core" }
+fair-draw = { path = "fair-draw" }
+storage-core = { path = "storage-core" }
 worker_utils = { path = "worker-utils" }
 # Frame-cost + in-flight-work counters. Pure std, no runtime — so `browser-fetch`
 # can increment a gauge without taking a dependency on any UI framework, and the

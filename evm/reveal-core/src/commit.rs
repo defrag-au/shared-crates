@@ -15,8 +15,11 @@ pub const VERSION: &str = "reveal/v1";
 pub const MIN_DELAY_SECS: u64 = 3_600;
 
 /// The commit transaction's data, field by field. Its text form
-/// ([`fmt::Display`]) is byte-exact: the seed hashes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// ([`fmt::Display`]) is byte-exact: the seed hashes it. In JSON it is that
+/// text, read back through [`CommitLine::parse`], so a serialised line is
+/// always the one the transaction carries and never a look-alike.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct CommitLine {
     pub chain: u64,
     pub contract: Address,
@@ -53,6 +56,20 @@ impl fmt::Display for CommitLine {
             self.images,
             self.block
         )
+    }
+}
+
+impl TryFrom<String> for CommitLine {
+    type Error = Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        Self::parse(&text)
+    }
+}
+
+impl From<CommitLine> for String {
+    fn from(line: CommitLine) -> Self {
+        line.to_string()
     }
 }
 

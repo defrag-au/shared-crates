@@ -10,5 +10,14 @@ description = "A deterministic NFT reveal, as a public specification and its ver
 # collector checks the reveal with the implementation that performed it.
 [dependencies]
 evm-core = { workspace = true }
+# The shuffle: `reveal/v1` uses `fair-draw/v1`'s permutation.
+fair-draw = { workspace = true }
+# The public record (`record.rs`) is a published JSON document.
+serde = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
+# Where the record's files can be fetched: IPFS or Arweave.
+storage-core = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

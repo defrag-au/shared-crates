@@ -1,8 +1,9 @@
-//! The CID `ipfs add` gives a file, worked out from the file's bytes alone.
+//! IPFS: content addressed by its own bytes.
 //!
-//! Pure: bytes in, CID string out — no node, no I/O, no runtime — so a
-//! release tool can know what a file's CID will be before uploading it, and
-//! check that the CID an upload service hands back is the one the bytes have.
+//! [`file_cid`] is the CID `ipfs add` gives a file, worked out from the
+//! file's bytes alone — no node, no I/O — so a release tool can know what a
+//! file's CID will be before uploading it, and check that the CID an upload
+//! service hands back is the one the bytes have.
 //!
 //! Two [`Profile`]s, each matching one `ipfs add` setting exactly (pinned by
 //! tests to CIDs kubo 0.43 produced for the same bytes): fixed 256 KiB
@@ -16,9 +17,13 @@
 //!   checks older on-chain CIDs against.
 //!
 //! A file only: a folder's CID needs a UnixFS directory node over these,
-//! which this crate does not build.
+//! which this module does not build.
+
+use std::fmt;
 
 use sha2::{Digest, Sha256};
+
+use crate::{Error, Result};
 
 /// Bytes per leaf: kubo's default fixed-size chunker.
 pub const CHUNK_SIZE: usize = 256 * 1024;
@@ -31,6 +36,56 @@ const DAG_PB: u8 = 0x70;
 const SHA2_256: u8 = 0x12;
 const UNIXFS_FILE: u64 = 2;
 
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const BASE58: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// An IPFS content id, in the two shapes `ipfs add` (and Pinata) give a file
+/// or folder hashed with sha2-256: CIDv1 in base32 (`b…`, 59 characters) or
+/// CIDv0 (`Qm…`, 46 characters of base58).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Cid(String);
+
+impl Cid {
+    pub fn parse(text: &str) -> Result<Self> {
+        let v1 =
+            text.len() == 59 && text.starts_with('b') && text.bytes().all(|b| BASE32.contains(&b));
+        let v0 =
+            text.len() == 46 && text.starts_with("Qm") && text.bytes().all(|b| BASE58.contains(&b));
+        if v1 || v0 {
+            Ok(Self(text.to_string()))
+        } else {
+            Err(Error(format!(
+                "`{text}` is not a sha2-256 CID (v1 base32 `b…` or v0 `Qm…`)"
+            )))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Cid {
+    type Error = Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        Self::parse(&text)
+    }
+}
+
+impl From<Cid> for String {
+    fn from(cid: Cid) -> Self {
+        cid.0
+    }
+}
+
+impl fmt::Display for Cid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Which `ipfs add` setting the CID is to match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -41,7 +96,7 @@ pub enum Profile {
 }
 
 /// The CID `ipfs add` gives `data` under `profile`.
-pub fn file_cid(data: &[u8], profile: Profile) -> String {
+pub fn file_cid(data: &[u8], profile: Profile) -> Cid {
     let mut level: Vec<Link> = if data.is_empty() {
         vec![leaf(&[], profile)]
     } else {
@@ -56,10 +111,12 @@ pub fn file_cid(data: &[u8], profile: Profile) -> String {
             .collect();
     }
     let root = &level[0];
-    match profile {
+    // Built here in one of the two shapes `Cid::parse` accepts, so it is
+    // constructed directly rather than parsed back.
+    Cid(match profile {
         Profile::V0 => base58(&root.cid),
         Profile::V1 => format!("b{}", base32(&root.cid)),
-    }
+    })
 }
 
 /// A block as its parent links to it.
@@ -162,7 +219,6 @@ fn put_bytes_field(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
 
 /// RFC 4648 base32, lowercase, unpadded — multibase `b`.
 fn base32(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
     let mut out = String::with_capacity(bytes.len() * 8 / 5 + 1);
     let (mut buffer, mut bits) = (0u32, 0u32);
     for &byte in bytes {
@@ -170,18 +226,17 @@ fn base32(bytes: &[u8]) -> String {
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            out.push(ALPHABET[((buffer >> bits) & 31) as usize] as char);
+            out.push(BASE32[((buffer >> bits) & 31) as usize] as char);
         }
     }
     if bits > 0 {
-        out.push(ALPHABET[((buffer << (5 - bits)) & 31) as usize] as char);
+        out.push(BASE32[((buffer << (5 - bits)) & 31) as usize] as char);
     }
     out
 }
 
 /// Bitcoin's base58 — how a CIDv0 is written.
 fn base58(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     let mut digits: Vec<u8> = Vec::new();
     for &byte in bytes {
         let mut carry = u32::from(byte);
@@ -197,7 +252,7 @@ fn base58(bytes: &[u8]) -> String {
     }
     let zeros = bytes.iter().take_while(|&&b| b == 0).count();
     std::iter::repeat_n('1', zeros)
-        .chain(digits.iter().rev().map(|&d| ALPHABET[d as usize] as char))
+        .chain(digits.iter().rev().map(|&d| BASE58[d as usize] as char))
         .collect()
 }
 
@@ -256,8 +311,37 @@ mod tests {
     #[test]
     fn a_file_gets_the_cid_kubo_gives_it() {
         for (what, bytes, v1, v0) in kubo_vectors() {
-            assert_eq!(file_cid(&bytes, Profile::V1), v1, "{what}, CIDv1");
-            assert_eq!(file_cid(&bytes, Profile::V0), v0, "{what}, CIDv0");
+            assert_eq!(file_cid(&bytes, Profile::V1).as_str(), v1, "{what}, CIDv1");
+            assert_eq!(file_cid(&bytes, Profile::V0).as_str(), v0, "{what}, CIDv0");
+        }
+    }
+
+    /// Every CID `file_cid` makes is one `Cid::parse` accepts, so building
+    /// it directly can never make a `Cid` the parser would refuse.
+    #[test]
+    fn every_cid_made_here_parses() {
+        for (what, bytes, _, _) in kubo_vectors() {
+            for profile in [Profile::V1, Profile::V0] {
+                let cid = file_cid(&bytes, profile);
+                assert_eq!(Cid::parse(cid.as_str()).as_ref(), Ok(&cid), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_sha256_cid_shapes_parse() {
+        let (_, _, v1, v0) = &kubo_vectors()[1];
+        for bad in [
+            &v1.to_uppercase(),
+            &v1[..58],
+            &format!("{v1}a"),
+            &format!("{}1", &v1[..58]),
+            &v0[..45],
+            &format!("{}0", &v0[..45]),
+            &format!("Qn{}", &v0[2..]),
+            "",
+        ] {
+            assert!(Cid::parse(bad).is_err(), "accepted: {bad}");
         }
     }
 

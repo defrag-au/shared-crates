@@ -4,9 +4,26 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Result};
 
-/// A 32-byte hash, written `0x` + 64 lower-case hex digits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// A 32-byte hash, written `0x` + 64 lower-case hex digits — in JSON too.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String", into = "String")]
 pub struct Hash32(pub [u8; 32]);
+
+impl TryFrom<String> for Hash32 {
+    type Error = Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        Self::parse(&text)
+    }
+}
+
+impl From<Hash32> for String {
+    fn from(hash: Hash32) -> Self {
+        hash.to_string()
+    }
+}
 
 impl Hash32 {
     /// Reads `0x` + 64 hex digits (either case). Without the `0x` it is

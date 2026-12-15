@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// A block as the chain reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub number: u64,
     pub timestamp: u64,

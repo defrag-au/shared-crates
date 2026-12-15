@@ -13,46 +13,9 @@ pub fn seed(commit: &CommitLine, block_hash: &Hash32) -> Hash32 {
     sha256(&bytes)
 }
 
-/// The stream of draws: `draw(k)` is the first 8 bytes of
-/// `sha256(seed ‖ k as u64 big-endian)`, big-endian.
-struct Draws {
-    seed: Hash32,
-    k: u64,
-}
-
-impl Draws {
-    fn next(&mut self) -> u64 {
-        let mut bytes = [0u8; 40];
-        bytes[..32].copy_from_slice(&self.seed.0);
-        bytes[32..].copy_from_slice(&self.k.to_be_bytes());
-        self.k += 1;
-        let digest = sha256(&bytes).0;
-        u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"))
-    }
-
-    /// Uniform in `0..n`: draws at or above the largest multiple of `n` that
-    /// fits in 2^64 are thrown away, so no remainder is favoured.
-    fn uniform(&mut self, n: u64) -> u64 {
-        let limit = (1u128 << 64) - ((1u128 << 64) % u128::from(n));
-        loop {
-            let x = self.next();
-            if u128::from(x) < limit {
-                return x % n;
-            }
-        }
-    }
-}
-
-/// The source ids `1..=n` shuffled by Fisher–Yates: for `i` from `n − 1` down
-/// to 1, swap `perm[i]` with `perm[uniform(i + 1)]`.
+/// The source ids `1..=n` in drawn order: `fair-draw/v1`'s permutation.
 pub fn permutation(seed: &Hash32, n: u32) -> Vec<u32> {
-    let mut perm: Vec<u32> = (1..=n).collect();
-    let mut draws = Draws { seed: *seed, k: 0 };
-    for i in (1..perm.len()).rev() {
-        let j = draws.uniform(i as u64 + 1) as usize;
-        perm.swap(i, j);
-    }
-    perm
+    fair_draw::permutation(&seed.0, n)
 }
 
 /// Which source each token shows: token `first + i` shows `sources[i]`.

@@ -46,19 +46,29 @@
 //! **The seed** ([`seed`]): once the target block is final,
 //! `sha256(commit line bytes ‖ 0x00 ‖ target block hash)`.
 //!
-//! **The shuffle** ([`permutation`]): Fisher–Yates over the source ids, each
-//! draw the first 8 bytes of `sha256(seed ‖ k)` (`k` a big-endian `u64`
-//! counter), with rejection sampling so no index is favoured. Token
-//! `first + i` shows source `perm[i]` ([`TokenMap`]).
+//! **The shuffle** ([`permutation`]): `fair-draw/v1`'s permutation of the
+//! source ids `1..=N` from the seed — a SHA-256 counter stream, rejection
+//! sampling, Fisher–Yates, specified in full in the `fair-draw` crate. Token
+//! `first + i` shows source `perm[i]` ([`TokenMap`]). `reveal/v1` is bound to
+//! `fair-draw/v1`: a different draw algorithm would be a new reveal version.
 //!
 //! Only SHA-256 is needed, so the whole reveal can be re-implemented from this
 //! page in any language.
+//!
+//! # The public record
+//!
+//! A reveal publishes one JSON index of its evidence, [`Record`]
+//! (`reveal-record/v1`): the collection, each published file's `sha256` and
+//! where it can be fetched (IPFS or Arweave), the commit transaction, the
+//! target block, and every `setBaseURI` since the reveal. It stores inputs
+//! only; the seed and the phase are worked out from them. See [`record`].
 
 mod changelog;
 mod commit;
 mod draw;
 mod hash;
 mod manifest;
+pub mod record;
 mod verify;
 
 pub use changelog::{CHANGELOG_HEADER, Change, ChangeKind, Changelog};
@@ -66,6 +76,10 @@ pub use commit::{CommitLine, MIN_DELAY_SECS, VERSION};
 pub use draw::{TOKEN_MAP_HEADER, TokenMap, permutation, seed};
 pub use hash::{Hash32, sha256};
 pub use manifest::{IMAGES_HEADER, ImageList, Manifest};
+pub use record::{Phase, Record, RecordFile};
+/// Where the record's files live: re-exported so a reader of the record needs
+/// no second import to name a location.
+pub use storage_core::{ArweaveId, Cid, Location};
 pub use verify::{Block, Check, Published, Report, verify};
 
 /// Why a published file or value is not what the specification says.
