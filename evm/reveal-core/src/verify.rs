@@ -177,8 +177,9 @@ pub fn verify(p: &Published) -> Report {
                 "image list is the committed one",
                 list.hash() == commit.images && list.len() == commit.supply,
                 format!(
-                    "{} images, {} · line says {}",
+                    "{} images, {} animations, {} · line says {}",
                     list.len(),
+                    list.animations().len(),
                     list.hash(),
                     commit.images
                 ),

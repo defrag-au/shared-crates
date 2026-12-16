@@ -30,7 +30,12 @@
 //! slot that was known to be unfinished) or `fix` (anything else).
 //!
 //! **The images** ([`ImageList`]): TSV `source_id\tsha256`, one row per
-//! source, the `sha256` of the exact image bytes that will be published.
+//! source, the `sha256` of the exact image bytes that will be published. A drop
+//! where some sources also publish an animation (a token's `animation_url`
+//! beside its still image) adds a third column, header
+//! `source_id\tsha256\tanimation_sha256`: the `sha256` of the exact animation
+//! bytes, empty for a source without one. With no animation the third column is
+//! left out, so a drop of stills always has the two-column file.
 //!
 //! **Lock 2, after the mint** ([`CommitLine`]): the owner sends a
 //! transaction to their own address whose data is one UTF-8 line:
@@ -39,7 +44,8 @@
 //! reveal/v1 chain=4663 contract=0x… supply=6000 first=1 provenance=0x… final=0x… changes=12 changelog=0x… images=0x… block=137000000
 //! ```
 //!
-//! It fixes the final manifest, the changelog, the final art, and the target
+//! It fixes the final manifest, the changelog, the final art (animations
+//! included), and the target
 //! block. Nothing changes after it. The target block must be mined at least
 //! [`MIN_DELAY_SECS`] after the commit's own block.
 //!
@@ -75,7 +81,7 @@ pub use changelog::{CHANGELOG_HEADER, Change, ChangeKind, Changelog};
 pub use commit::{CommitLine, MIN_DELAY_SECS, VERSION};
 pub use draw::{TOKEN_MAP_HEADER, TokenMap, permutation, seed};
 pub use hash::{Hash32, sha256};
-pub use manifest::{IMAGES_HEADER, ImageList, Manifest};
+pub use manifest::{ANIMATED_IMAGES_HEADER, IMAGES_HEADER, ImageList, Manifest};
 pub use record::{Phase, Record, RecordFile};
 /// Where the record's files live: re-exported so a reader of the record needs
 /// no second import to name a location.

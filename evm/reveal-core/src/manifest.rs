@@ -8,6 +8,9 @@ use crate::{Error, Hash32, Result, sha256};
 /// The image list's header.
 pub const IMAGES_HEADER: &str = "source_id\tsha256";
 
+/// The image list's header when some source also publishes an animation.
+pub const ANIMATED_IMAGES_HEADER: &str = "source_id\tsha256\tanimation_sha256";
+
 /// A manifest: TSV, a header whose first field is `source_id`, then rows keyed
 /// by ascending source id, every id `1..=N` present.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,19 +93,38 @@ impl Manifest {
     }
 }
 
-/// The image list: `source_id\tsha256`, one row per source, ascending.
+/// The image list: `source_id\tsha256`, one row per source, ascending. When
+/// some sources also publish an animation (a token's `animation_url` beside its
+/// still), a third column `animation_sha256` carries its hash, empty for the
+/// sources without one. A list with no animation has no third column, so each
+/// set of hashes has exactly one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageList {
     hash: Hash32,
     images: Vec<Hash32>,
+    animations: BTreeMap<u32, Hash32>,
 }
 
 impl ImageList {
     /// Writes the list for images given in source order (source 1 first).
     pub fn render(images: &[Hash32]) -> String {
-        let mut out = format!("{IMAGES_HEADER}\n");
-        for (i, image) in images.iter().enumerate() {
-            out.push_str(&format!("{}\t{}\n", i + 1, image.bare()));
+        Self::render_with_animations(images, &BTreeMap::new())
+    }
+
+    /// Writes the list for images in source order and the animations of the
+    /// sources that have one. With no animation it is [`ImageList::render`].
+    pub fn render_with_animations(images: &[Hash32], animations: &BTreeMap<u32, Hash32>) -> String {
+        if animations.is_empty() {
+            let mut out = format!("{IMAGES_HEADER}\n");
+            for (i, image) in images.iter().enumerate() {
+                out.push_str(&format!("{}\t{}\n", i + 1, image.bare()));
+            }
+            return out;
+        }
+        let mut out = format!("{ANIMATED_IMAGES_HEADER}\n");
+        for (id, image) in (1u32..).zip(images) {
+            let animation = animations.get(&id).map(Hash32::bare).unwrap_or_default();
+            out.push_str(&format!("{id}\t{}\t{animation}\n", image.bare()));
         }
         out
     }
@@ -113,36 +135,56 @@ impl ImageList {
         let (header, rows) = lines
             .split_first()
             .ok_or_else(|| format_error(what, 1, "the file is empty"))?;
-        if *header != IMAGES_HEADER {
-            return Err(format_error(
-                what,
-                1,
-                &format!("the header is not `{IMAGES_HEADER}`"),
-            ));
-        }
+        let animated = match *header {
+            IMAGES_HEADER => false,
+            ANIMATED_IMAGES_HEADER => true,
+            _ => {
+                return Err(format_error(
+                    what,
+                    1,
+                    &format!("the header is not `{IMAGES_HEADER}` or `{ANIMATED_IMAGES_HEADER}`"),
+                ));
+            }
+        };
+        let digest = |line: usize, text: &str| {
+            Hash32::parse_bare(text).map_err(|e| format_error(what, line, &e.to_string()))
+        };
         let mut images = Vec::with_capacity(rows.len());
+        let mut animations = BTreeMap::new();
         for (i, row) in rows.iter().enumerate() {
             let line = i + 2;
-            let (id, digest) = row
-                .split_once('\t')
-                .ok_or_else(|| format_error(what, line, "not two fields"))?;
-            if source_id(what, line, id)? != i as u32 + 1 {
+            let fields: Vec<&str> = row.split('\t').collect();
+            let expected = if animated { 3 } else { 2 };
+            if fields.len() != expected {
+                return Err(format_error(what, line, &format!("not {expected} fields")));
+            }
+            let id = source_id(what, line, fields[0])?;
+            if id != i as u32 + 1 {
                 return Err(format_error(
                     what,
                     line,
                     &format!("expected source {}", i + 1),
                 ));
             }
-            images.push(
-                Hash32::parse_bare(digest).map_err(|e| format_error(what, line, &e.to_string()))?,
-            );
+            images.push(digest(line, fields[1])?);
+            if animated && !fields[2].is_empty() {
+                animations.insert(id, digest(line, fields[2])?);
+            }
         }
         if images.is_empty() {
             return Err(format_error(what, 2, "no sources"));
         }
+        if animated && animations.is_empty() {
+            return Err(format_error(
+                what,
+                1,
+                "an animation column with no animation: write the two-column list",
+            ));
+        }
         Ok(Self {
             hash: sha256(bytes),
             images,
+            animations,
         })
     }
 
@@ -166,6 +208,16 @@ impl ImageList {
     /// Every image hash by source id, for lookups by hash.
     pub fn by_source(&self) -> BTreeMap<u32, Hash32> {
         (1..).zip(self.images.iter().copied()).collect()
+    }
+
+    /// Source `id`'s animation hash, if it publishes one.
+    pub fn animation(&self, id: u32) -> Option<Hash32> {
+        self.animations.get(&id).copied()
+    }
+
+    /// The animation hashes, by source id: only the sources that have one.
+    pub fn animations(&self) -> &BTreeMap<u32, Hash32> {
+        &self.animations
     }
 }
 
@@ -266,5 +318,63 @@ mod tests {
 
         let skipped = format!("source_id\tsha256\n2\t{}\n", images[0].bare());
         assert!(ImageList::parse(skipped.as_bytes()).is_err());
+        assert_eq!(list.animation(1), None);
+        assert!(list.animations().is_empty());
+    }
+
+    #[test]
+    fn an_animated_image_list_round_trips() {
+        let images = [sha256(b"one"), sha256(b"two")];
+        let animations = BTreeMap::from([(2, sha256(b"loop"))]);
+        let text = ImageList::render_with_animations(&images, &animations);
+        assert_eq!(
+            text,
+            format!(
+                "source_id\tsha256\tanimation_sha256\n1\t{}\t\n2\t{}\t{}\n",
+                images[0].bare(),
+                images[1].bare(),
+                animations[&2].bare()
+            )
+        );
+        let list = ImageList::parse(text.as_bytes()).unwrap();
+        assert_eq!(list.image(2), Some(images[1]));
+        assert_eq!(list.animation(1), None);
+        assert_eq!(list.animation(2), Some(sha256(b"loop")));
+        assert_eq!(list.hash(), sha256(text.as_bytes()));
+        // No animation: exactly the two-column list.
+        assert_eq!(
+            ImageList::render_with_animations(&images, &BTreeMap::new()),
+            ImageList::render(&images)
+        );
+    }
+
+    #[test]
+    fn an_image_list_has_one_reading() {
+        let (a, b) = (sha256(b"one").bare(), sha256(b"loop").bare());
+        let bad = [
+            (
+                format!("source_id\tsha256\tanimation_sha256\n1\t{a}\t\n"),
+                "an animation column with no animation",
+            ),
+            (
+                format!("source_id\tsha256\n1\t{a}\t{b}\n"),
+                "a third field without the header",
+            ),
+            (
+                format!("source_id\tsha256\tanimation_sha256\n1\t{a}\n"),
+                "a missing third field",
+            ),
+            (
+                format!("source_id\tsha256\tanimation_sha256\n1\t{a}\tnot-a-hash\n"),
+                "a bad animation hash",
+            ),
+            (format!("source_id\tsha\n1\t{a}\n"), "an unknown header"),
+        ];
+        for (text, why) in bad {
+            assert!(
+                ImageList::parse(text.as_bytes()).is_err(),
+                "{why} was accepted"
+            );
+        }
     }
 }

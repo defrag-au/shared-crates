@@ -222,6 +222,26 @@ impl OpenseaClient {
         self.get_json(&path).await
     }
 
+    /// `GET /offers/collection/{slug}/all` — one page of the collection's live offers,
+    /// highest first: on one token, on traits and on the whole collection. `limit` is at
+    /// most 100; `cursor` is the previous page's `next`, passed back unchanged.
+    pub async fn collection_offers_page(
+        &self,
+        slug: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<OffersPage, OpenseaError> {
+        let mut path = format!(
+            "/offers/collection/{}/all?limit={}",
+            encode_query_value(slug),
+            limit.unwrap_or(100).min(100)
+        );
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
     /// `GET /events/collection/{slug}` — one page of events of `kinds`, newest first, after
     /// `after` (unix seconds) when given; `cursor` is the previous page's `next`.
     pub async fn collection_events(

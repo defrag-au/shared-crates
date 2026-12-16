@@ -13,7 +13,7 @@
 use opensea_client::{
     AssetEvent, BestListings, ChainInfo, ChainSlug, CollectionDetails, CollectionEvents,
     CollectionPage, CollectionStats, Contract, NftBatchResponse, NftPage, NftResponse,
-    OpenseaClient, OrderType, PaymentToken, TransferType,
+    OffersPage, OpenseaClient, OrderType, PaymentToken, TransferType,
 };
 
 const CHAINS: &str = include_str!("fixtures/chains.json");
@@ -27,6 +27,10 @@ const CONTRACT: &str = include_str!("fixtures/contract_stonkbrokers.json");
 const NFTS_PAGE: &str = include_str!("fixtures/contract_stonkbrokers_nfts_page.json");
 /// Captured 2026-11-29, `?limit=3`.
 const BEST_LISTINGS: &str = include_str!("fixtures/best_listings_syndicaterh.json");
+/// Captured 2026-12-16 from `/offers/collection/syndicaterh/all?limit=100` (two pages), then
+/// cut to four offers — one on a token, one on the collection, one on a trait, and a trait
+/// offer for five — with each order's `signature` removed. Every other field is verbatim.
+const OFFERS_ALL: &str = include_str!("fixtures/offers_all_syndicaterh.json");
 /// Captured 2026-11-29: `?event_type=sale&limit=1`, `?event_type=mint&limit=1`, and
 /// `?event_type=sale&event_type=transfer&event_type=listing&after=…&limit=6`.
 const EVENTS_SALE: &str = include_str!("fixtures/events_sale_syndicaterh.json");
@@ -395,6 +399,66 @@ fn best_listings_parse_cheapest_first_with_token_price_and_end() {
     assert!(
         prices.windows(2).all(|pair| pair[0] <= pair[1]),
         "{prices:?}"
+    );
+}
+
+#[test]
+fn offers_parse_on_a_token_on_traits_and_on_the_collection() {
+    let page: OffersPage =
+        serde_json::from_str(OFFERS_ALL).expect("offers_all_syndicaterh.json should parse");
+    assert_eq!(page.offers.len(), 4);
+    assert!(page.next.is_some());
+
+    let on_token = &page.offers[0];
+    assert!(on_token.criteria.is_none());
+    assert_eq!(
+        on_token
+            .asset
+            .as_ref()
+            .and_then(|asset| asset.identifier.as_deref()),
+        Some("1841")
+    );
+    assert_eq!(
+        on_token.offerer(),
+        Some("0x72762dd1e5dd6514b8f1117ba0ab83525817163d")
+    );
+    assert_eq!(on_token.price_per_item.currency, "WETH");
+    assert_eq!(on_token.price_per_item.value, 250_000_000_000_000_000);
+    assert_eq!(on_token.ends_at(), Some(1_797_917_118));
+    // 1% to OpenSea and 10% to the creator, out of 0.25.
+    assert_eq!(on_token.net_per_item(), Some(222_500_000_000_000_000));
+
+    let on_collection = &page.offers[1];
+    let criteria = on_collection.criteria.as_ref().expect("criteria");
+    assert!(criteria.traits.is_none());
+    assert_eq!(criteria.encoded_token_ids.as_deref(), Some("*"));
+    assert!(
+        on_collection
+            .asset
+            .as_ref()
+            .is_some_and(|asset| asset.identifier.is_none())
+    );
+
+    let on_trait = &page.offers[2];
+    let traits = on_trait
+        .criteria
+        .as_ref()
+        .and_then(|criteria| criteria.traits.as_ref())
+        .expect("a trait offer names its traits");
+    assert_eq!(traits[0].trait_type, "Class");
+    assert_eq!(traits[0].value, "King");
+
+    // An offer for five states its payment and fees for all five; the net is still per token.
+    let for_five = &page.offers[3];
+    assert_eq!(for_five.remaining_quantity, Some(5));
+    assert_eq!(for_five.price_per_item.value, 35_000_000_000_000_000);
+    assert_eq!(for_five.net_per_item(), Some(31_150_000_000_000_000));
+    assert!(
+        for_five
+            .criteria
+            .as_ref()
+            .and_then(|criteria| criteria.encoded_token_ids.as_deref())
+            .is_some_and(|ids| ids.starts_with("2:4,"))
     );
 }
 

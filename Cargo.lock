@@ -6570,6 +6570,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reveal-guide-wire"
+version = "0.1.0"
+dependencies = [
+ "evm-core",
+ "reveal-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

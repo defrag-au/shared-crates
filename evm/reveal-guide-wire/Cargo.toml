@@ -1,0 +1,18 @@
+[package]
+name = "reveal-guide-wire"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "What a reveal's CLI and its guide worker say to each other: the drop's configuration, the prepared commit, the commit report, the roles, the routes and the timings both hold to"
+
+# Pure, like `reveal-core` and `evm-core`: serde and nothing that runs. The release CLI writes
+# these types and the guide worker reads them, so a field one side adds is a field the other
+# has — the two used to keep a copy each, and the copies drifted.
+[dependencies]
+evm-core = { workspace = true }
+# The collection a reveal is for, and the names its files are published under.
+reveal-core = { path = "../reveal-core" }
+serde = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
