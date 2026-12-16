@@ -58,4 +58,4 @@ pub use evm_core::{
     AbiError, Address, AddressError, BlockTag, HexData, HexError, Log, LogFilter, LogTopic,
     Quantity, Receipt, ReceiptStatus, TxHash, U256, U256Error,
 };
-pub use rpc::{EvmRpcClient, RpcError};
+pub use rpc::{Answers, Batch, EvmRpcClient, RpcError, Slot};

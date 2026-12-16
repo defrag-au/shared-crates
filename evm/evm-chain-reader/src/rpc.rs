@@ -97,6 +97,10 @@ pub enum RpcError {
     /// Neither a result nor an error. Not a shape a node should send.
     #[error("the json-rpc response carried neither a result nor an error")]
     Empty,
+    /// A batch whose response left a request unanswered. Never read as [`RpcError::Empty`]:
+    /// a node that dropped a request has not said the result is `null`.
+    #[error("the batch of {asked} got no answer to request {missing}")]
+    Unanswered { asked: usize, missing: usize },
     /// The result was well-formed JSON of the wrong shape for the call — an
     /// `ownerOf` that did not return an address.
     #[error(transparent)]
@@ -104,6 +108,135 @@ pub enum RpcError {
     /// A hex field that did not decode.
     #[error(transparent)]
     Hex(#[from] HexError),
+}
+
+/// One answer in a batch response.
+#[derive(Debug, Deserialize)]
+struct BatchItem {
+    id: u64,
+    #[serde(default)]
+    result: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<RpcFailure>,
+}
+
+/// Several requests sent as one HTTP request: one unit against a rate limit that counts
+/// requests, and one moment on the chain rather than several.
+///
+/// ```ignore
+/// let mut batch = Batch::new();
+/// let head = batch.add::<_, Quantity>("eth_blockNumber", NoParams())?;
+/// let mut answers = client.send(&batch).await?;
+/// let head = answers.take(head)?;
+/// ```
+#[derive(Debug, Default, Clone)]
+pub struct Batch {
+    calls: Vec<(String, serde_json::Value)>,
+}
+
+/// Where a batch's answer to one request will be, and the type it is read as.
+#[derive(Debug)]
+pub struct Slot<R> {
+    index: usize,
+    reads: std::marker::PhantomData<fn() -> R>,
+}
+
+// By hand: a derive would ask `R: Copy`, and a slot is an index whatever it reads.
+impl<R> Clone for Slot<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for Slot<R> {}
+
+impl Batch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a request. Its answer is taken from the [`Answers`] with the slot returned.
+    pub fn add<P: Serialize, R>(&mut self, method: &str, params: P) -> Result<Slot<R>, RpcError> {
+        let params = serde_json::to_value(params)?;
+        self.calls.push((method.to_owned(), params));
+        Ok(Slot {
+            index: self.calls.len() - 1,
+            reads: std::marker::PhantomData,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+}
+
+/// A batch's answers, each taken once with the [`Slot`] its request was given.
+#[derive(Debug)]
+pub struct Answers {
+    items: Vec<Option<Result<serde_json::Value, RpcError>>>,
+}
+
+impl Answers {
+    /// The answer to one request, as [`EvmRpcClient::call`] would have given it: the node's
+    /// error is [`RpcError::Rpc`], its `null` is [`RpcError::Empty`].
+    ///
+    /// # Panics
+    ///
+    /// If the slot is from another batch and out of range, or its answer was already taken.
+    pub fn take<R: DeserializeOwned>(&mut self, slot: Slot<R>) -> Result<R, RpcError> {
+        let value = self.items[slot.index]
+            .take()
+            .expect("a batch answer is taken once")?;
+        Ok(serde_json::from_value(value)?)
+    }
+}
+
+/// Reads a batch response body into answers in the order the requests were added, whatever
+/// order the node answered in. `first_id` is the id the first request was sent with.
+fn parse_batch(body: &str, first_id: u64, asked: usize) -> Result<Answers, RpcError> {
+    let items: Vec<BatchItem> = match serde_json::from_str(body) {
+        Ok(items) => items,
+        // A node that refuses the whole batch answers with one error object, not an array.
+        Err(not_an_array) => {
+            return Err(match serde_json::from_str::<RpcBody>(body) {
+                Ok(RpcBody {
+                    error: Some(failure),
+                }) => RpcError::Rpc {
+                    code: failure.code,
+                    message: failure.message,
+                },
+                _ => RpcError::Decode(not_an_array),
+            });
+        }
+    };
+    let mut answers: Vec<Option<Result<serde_json::Value, RpcError>>> =
+        (0..asked).map(|_| None).collect();
+    for item in items {
+        let Some(slot) = item
+            .id
+            .checked_sub(first_id)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| answers.get_mut(i))
+        else {
+            continue;
+        };
+        *slot = Some(match (item.error, item.result) {
+            (Some(failure), _) => Err(RpcError::Rpc {
+                code: failure.code,
+                message: failure.message,
+            }),
+            (None, Some(value)) => Ok(value),
+            (None, None) => Err(RpcError::Empty),
+        });
+    }
+    if let Some(missing) = answers.iter().position(Option::is_none) {
+        return Err(RpcError::Unanswered { asked, missing });
+    }
+    Ok(Answers { items: answers })
 }
 
 /// A JSON-RPC client for one EVM node.
@@ -256,6 +389,38 @@ impl EvmRpcClient {
 
         parse_response(&response.data)
     }
+
+    /// Every request in `batch`, as one HTTP request. `Err` is the request as a whole
+    /// failing; each request's own outcome is read from the [`Answers`].
+    pub async fn send(&self, batch: &Batch) -> Result<Answers, RpcError> {
+        let asked = batch.len();
+        let first_id = self.next_id.fetch_add(asked as u64, Ordering::Relaxed);
+        let requests: Vec<RpcRequest<'_, &serde_json::Value>> = batch
+            .calls
+            .iter()
+            .zip(first_id..)
+            .map(|((method, params), id)| RpcRequest {
+                jsonrpc: "2.0",
+                id,
+                method,
+                params,
+            })
+            .collect();
+
+        let response = self
+            .http
+            .request_text_with_details(HttpMethod::POST, &self.url, Some(&requests))
+            .await?;
+
+        if !(200..300).contains(&response.status_code) {
+            return Err(RpcError::Transport {
+                status: response.status_code,
+                body: truncate(&response.data),
+            });
+        }
+
+        parse_batch(&response.data, first_id, asked)
+    }
 }
 
 /// Reads a response body, preferring the node's error over its result.
@@ -379,6 +544,74 @@ mod tests {
             parse_response::<HexData>(r#"{"jsonrpc":"2.0","id":1,"result":null}"#).unwrap_err(),
             RpcError::Empty
         ));
+    }
+
+    #[test]
+    fn a_batch_is_read_in_the_order_asked_whatever_order_it_was_answered_in() {
+        let mut batch = Batch::new();
+        let head = batch
+            .add::<_, Quantity>("eth_blockNumber", NoParams())
+            .unwrap();
+        let reverted = batch.add::<_, HexData>("eth_call", NoParams()).unwrap();
+        let unmined = batch
+            .add::<_, Receipt>("eth_getTransactionReceipt", NoParams())
+            .unwrap();
+        // Ids start at 7, as a client that has already made six calls would send them.
+        let mut answers = parse_batch(
+            r#"[{"jsonrpc":"2.0","id":9,"result":null},
+                {"jsonrpc":"2.0","id":8,"error":{"code":3,"message":"execution reverted","data":"0x"}},
+                {"jsonrpc":"2.0","id":7,"result":"0x2a"}]"#,
+            7,
+            batch.len(),
+        )
+        .unwrap();
+        assert_eq!(answers.take(head).unwrap().get(), 42);
+        assert!(matches!(
+            answers.take(reverted).unwrap_err(),
+            RpcError::Rpc { code: 3, .. }
+        ));
+        assert!(matches!(
+            answers.take(unmined).unwrap_err(),
+            RpcError::Empty
+        ));
+    }
+
+    #[test]
+    fn a_batch_with_a_request_unanswered_is_not_read_as_empty() {
+        let error = parse_batch(r#"[{"jsonrpc":"2.0","id":1,"result":"0x1"}]"#, 1, 2).unwrap_err();
+        assert!(matches!(
+            error,
+            RpcError::Unanswered {
+                asked: 2,
+                missing: 1
+            }
+        ));
+    }
+
+    #[test]
+    fn a_batch_refused_whole_is_the_nodes_error() {
+        let error = parse_batch(
+            r#"{"jsonrpc":"2.0","error":{"code":429,"message":"Too Many Requests"}}"#,
+            1,
+            2,
+        )
+        .unwrap_err();
+        assert!(matches!(error, RpcError::Rpc { code: 429, .. }));
+    }
+
+    #[test]
+    fn a_batch_request_serialises_as_an_array_of_calls() {
+        let params = serde_json::to_value(("latest", false)).unwrap();
+        let requests = vec![RpcRequest {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_getBlockByNumber",
+            params: &params,
+        }];
+        assert_eq!(
+            serde_json::to_string(&requests).unwrap(),
+            r#"[{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}]"#
+        );
     }
 
     #[test]
