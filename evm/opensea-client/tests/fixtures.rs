@@ -12,8 +12,8 @@
 
 use opensea_client::{
     AssetEvent, BestListings, ChainInfo, ChainSlug, CollectionDetails, CollectionEvents,
-    CollectionPage, CollectionStats, Contract, NftBatchResponse, NftPage, NftResponse,
-    OffersPage, OpenseaClient, OrderType, PaymentToken, TransferType,
+    CollectionPage, CollectionStats, Contract, NftBatchResponse, NftPage, NftResponse, OffersPage,
+    OpenseaClient, OrderType, PaymentToken, TransferType,
 };
 
 const CHAINS: &str = include_str!("fixtures/chains.json");

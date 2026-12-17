@@ -68,12 +68,18 @@
 //! where it can be fetched (IPFS or Arweave), the commit transaction, the
 //! target block, and every `setBaseURI` since the reveal. It stores inputs
 //! only; the seed and the phase are worked out from them. See [`record`].
+//!
+//! Beside it, and no part of the proof, a drop may publish its [`IssueLog`]
+//! (`reveal-issues/v1`): tokens reported as wrong since the reveal ([`issues`]),
+//! and notices about a matter many tokens share ([`notices`]).
 
 mod changelog;
 mod commit;
 mod draw;
 mod hash;
+pub mod issues;
 mod manifest;
+pub mod notices;
 pub mod record;
 mod verify;
 
@@ -81,7 +87,9 @@ pub use changelog::{CHANGELOG_HEADER, Change, ChangeKind, Changelog};
 pub use commit::{CommitLine, MIN_DELAY_SECS, VERSION};
 pub use draw::{TOKEN_MAP_HEADER, TokenMap, permutation, seed};
 pub use hash::{Hash32, sha256};
+pub use issues::{Issue, IssueLog, IssueSchema, IssueStatus, Standing};
 pub use manifest::{ANIMATED_IMAGES_HEADER, IMAGES_HEADER, ImageList, Manifest};
+pub use notices::{Notice, NoticeStanding, NoticeStatus, SharedTrait, Update};
 pub use record::{Phase, Record, RecordFile};
 /// Where the record's files live: re-exported so a reader of the record needs
 /// no second import to name a location.

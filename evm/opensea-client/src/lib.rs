@@ -40,9 +40,11 @@
 //! subset — it is not a way to avoid the key for the rest.
 
 mod drops;
+mod offers;
 mod types;
 
 pub use drops::*;
+pub use offers::*;
 pub use types::*;
 
 use std::time::Duration;
@@ -330,21 +332,27 @@ impl OpenseaClient {
             .client
             .request_text_with_details::<()>(HttpMethod::GET, &url, None)
             .await?;
+        decode(response)
+    }
+}
 
-        if !(200..300).contains(&response.status_code) {
-            if response.status_code == 429 {
-                return Err(OpenseaError::RateLimited {
-                    retry_after_seconds: response.retry_after_seconds(),
-                });
-            }
-            return Err(OpenseaError::Api {
-                status: response.status_code,
-                errors: parse_errors(&response.data),
+/// A response decoded into `T`, or the error it carries: a rate limit with its
+/// `retry-after`, or OpenSea's own reasons for a refusal.
+fn decode<T: DeserializeOwned>(
+    response: http_client::ResponseDetails<String>,
+) -> Result<T, OpenseaError> {
+    if !(200..300).contains(&response.status_code) {
+        if response.status_code == 429 {
+            return Err(OpenseaError::RateLimited {
+                retry_after_seconds: response.retry_after_seconds(),
             });
         }
-
-        Ok(serde_json::from_str(&response.data)?)
+        return Err(OpenseaError::Api {
+            status: response.status_code,
+            errors: parse_errors(&response.data),
+        });
     }
+    Ok(serde_json::from_str(&response.data)?)
 }
 
 /// The path of one token. Percent-encoded per segment: an ERC-1155 id is not

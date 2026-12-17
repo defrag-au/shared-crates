@@ -43,8 +43,8 @@ mod resident;
 mod shadow;
 
 pub use look::{
-    aces, Ambient, Bloom, Fog, Glass, Glow, Grade, Haze, Lighting, Look, Mirror, Shadows, Sheen,
-    Specular, Tone, Wear,
+    aces, agx_punchy, Ambient, Bloom, Fog, Glass, Glow, Grade, Haze, Lighting, Look, Mirror,
+    Shadows, Sheen, Specular, Tone, ToneCurve, Wear,
 };
 
 use std::collections::HashMap;
@@ -855,7 +855,8 @@ void main() {
         // faces the eye, darker at its edges, so it reads as a volume.
         // Squared: most of a cylinder faces the eye, so a linear ramp only
         // darkened a sliver at each side.
-        rgb *= mix(Glow.x, Glow.y, facing * facing * facing);
+        float square = facing * facing * facing;
+        rgb = rgb * mix(Glow.x, Glow.y, square) + Glow.w * square * alpha * alpha;
     }
     if (FogRange.z > 0.5) {
         float d = length(world - Eye.xyz);
@@ -1001,9 +1002,13 @@ void main() {
 /// The frame plus its bloom, graded: `BloomParams.x` intensity; `Grade` =
 /// exposure, contrast, saturation, vignette; `Tone` = whether the targets
 /// hold the reversible curve (x), whether to tone map (y) and the curve's
-/// own exposure (z).
+/// own exposure (z), and the curve itself (w: 0 ACES, 1 AgX Punchy).
 const COMPOSITE_FRAGMENT: &str = r#"#version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 varying mediump vec2 uv;
 uniform sampler2D Texture;
 uniform sampler2D Bloom;
@@ -1017,23 +1022,45 @@ vec3 to_srgb(vec3 x) {
     x = clamp(x, 0.0, 1.0);
     return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x));
 }
+// `look::agx_punchy`: linear in, display sRGB out.
+vec3 agx_punchy(vec3 c) {
+    c = mat3(0.842479, 0.0423282, 0.0423757,
+             0.0784336, 0.8784686, 0.0784336,
+             0.0792237, 0.0791661, 0.879143) * max(c, vec3(0.0));
+    vec3 x = clamp((log2(max(c, vec3(1e-5))) + 12.47393) / 16.5, 0.0, 1.0);
+    vec3 x2 = x * x;
+    vec3 x4 = x2 * x2;
+    c = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x
+        + 0.4298 * x2 + 0.1191 * x - 0.00232;
+    c = pow(max(c, vec3(0.0)), vec3(1.35));
+    c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, 1.4);
+    c = mat3(1.196879, -0.0528969, -0.0529716,
+             -0.0980209, 1.1519031, -0.0980435,
+             -0.0990297, -0.0989612, 1.1510737) * c;
+    return clamp(c, 0.0, 1.0);
+}
 void main() {
     vec4 frame = texture2D(Texture, uv);
     vec3 c = to_lin(frame.rgb);
-    vec3 glow = to_lin(texture2D(Bloom, uv).rgb);
+    vec3 glow =to_lin(texture2D(Bloom, uv).rgb);
     if (Tone.x > 0.5) {
         c = c / max(1.0 - c, 1.0 / 255.0);
         glow = glow / max(1.0 - glow, 1.0 / 255.0);
     }
     c += glow * BloomParams.x;
     c *= Grade.x;
-    if (Tone.y > 0.5) {
-        // The ACES fit (`look::aces`).
-        // Capped first: past 64 the curve is 1, and mediump overflows.
-        c = min(c * Tone.z, vec3(64.0));
-        c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+    vec3 s;
+    if (Tone.y > 0.5 && Tone.w > 0.5) {
+        s = agx_punchy(min(c * Tone.z, vec3(64.0)));
+    } else {
+        if (Tone.y > 0.5) {
+            // The ACES fit (`look::aces`).
+            // Capped first: past 64 the curve is 1, and mediump overflows.
+            c = min(c * Tone.z, vec3(64.0));
+            c = clamp((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0);
+        }
+        s = to_srgb(c);
     }
-    vec3 s = to_srgb(c);
     s = (s - 0.5) * Grade.y + 0.5;
     float luma = dot(s, vec3(0.2126, 0.7152, 0.0722));
     s = mix(vec3(luma), s, Grade.z);
@@ -1721,7 +1748,7 @@ impl LitValues {
                 glow.map_or(1.0, |g| g.edge),
                 glow.map_or(1.0, |g| g.centre),
                 on(glow.is_some()),
-                0.0,
+                glow.map_or(0.0, |g| g.scatter),
             ),
             shadow,
             tone,
@@ -2479,7 +2506,10 @@ impl Renderer {
                 if encode { 1.0 } else { 0.0 },
                 if look.tone.is_some() { 1.0 } else { 0.0 },
                 look.tone.map_or(1.0, |t| t.exposure),
-                0.0,
+                match look.tone.map(|t| t.curve) {
+                    Some(ToneCurve::AgxPunchy) => 1.0,
+                    Some(ToneCurve::Aces) | None => 0.0,
+                },
             ),
         );
         composite.set_texture("Bloom", targets.half_a.texture.clone());

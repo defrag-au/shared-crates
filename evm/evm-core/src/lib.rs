@@ -37,6 +37,7 @@ pub mod log;
 pub mod prepared;
 pub mod request;
 pub mod selector;
+pub mod siwe;
 pub mod uint256;
 
 pub use abi::{AbiError, AbiValue, Function};

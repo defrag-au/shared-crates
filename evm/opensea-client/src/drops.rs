@@ -23,7 +23,7 @@ use http_client::{HttpClient, HttpMethod};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::{encode_query_value, parse_errors, OpenseaClient, OpenseaError, BASE_URL};
+use crate::{BASE_URL, OpenseaClient, OpenseaError, encode_query_value, parse_errors};
 
 /// `POST /auth/tokens/exchange` request.
 #[derive(Debug, Serialize)]
@@ -480,9 +480,8 @@ mod tests {
                 value: "Line".into(),
             }],
         };
-        let body =
-            serde_json::to_string(&UpdateDropItem::with_animation(&item, "ipfs://bafyloop"))
-                .unwrap();
+        let body = serde_json::to_string(&UpdateDropItem::with_animation(&item, "ipfs://bafyloop"))
+            .unwrap();
         assert_eq!(
             body,
             r#"{"media_token":"kept","name":"Lab #001","animation_url":"ipfs://bafyloop","traits":[{"trait_type":"Bay","value":"Line"}]}"#
