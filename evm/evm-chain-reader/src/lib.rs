@@ -14,6 +14,10 @@
 //!   replayable log or only a marketplace signal — see [`erc4906`]'s module docs.
 //! - [`EvmRpcClient::get_logs`] is the general log query all of the above are built
 //!   on, because a reconcile also has to be able to ask its own question.
+//! - [`EvmRpcClient::block_headers`] reads many blocks' height, hash, parent and time
+//!   in one batch — what a follower stamps rows with and checks reorgs against.
+//! - [`alchemy`] is Alchemy's Transfers API: any block range, several contracts at
+//!   once, where `eth_getLogs` is capped at ten blocks.
 //!
 //! # What it does not do
 //!
@@ -43,6 +47,7 @@
 //! is a scan that silently returns nothing — the same silent-failure shape as
 //! OpenSea's wrong slug.
 
+pub mod alchemy;
 mod erc4906;
 mod erc721;
 mod rpc;
@@ -55,7 +60,7 @@ pub use erc4906::{
 };
 pub use evm_core::erc721::{TRANSFER_TOPIC, Transfer, decode_transfer};
 pub use evm_core::{
-    AbiError, Address, AddressError, BlockTag, HexData, HexError, Log, LogFilter, LogTopic,
-    Quantity, Receipt, ReceiptStatus, TxHash, U256, U256Error,
+    AbiError, Address, AddressError, BlockHeader, BlockTag, HexData, HexError, Log, LogFilter,
+    LogTopic, Quantity, Receipt, ReceiptStatus, TxHash, U256, U256Error,
 };
-pub use rpc::{Answers, Batch, EvmRpcClient, RpcError, Slot};
+pub use rpc::{Answers, Batch, EvmRpcClient, HEADERS_PER_BATCH, RpcError, Slot};

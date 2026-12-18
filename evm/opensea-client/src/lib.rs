@@ -244,6 +244,43 @@ impl OpenseaClient {
         self.get_json(&path).await
     }
 
+    /// `GET /offers/collection/{slug}/traits` — one page of the live offers on one trait,
+    /// highest first. The whole of that trait's offers, however long the collection's book:
+    /// what [`collection_offers_page`](Self::collection_offers_page) cannot promise once a
+    /// reader stops paging it.
+    pub async fn trait_offers_page(
+        &self,
+        slug: &str,
+        trait_type: &str,
+        value: &str,
+        cursor: Option<&str>,
+    ) -> Result<OffersPage, OpenseaError> {
+        let mut path = format!(
+            "/offers/collection/{}/traits?type={}&value={}&limit=100",
+            encode_query_value(slug),
+            encode_query_value(trait_type),
+            encode_query_value(value),
+        );
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
+    /// `GET /offers/collection/{slug}` — one page of the live offers on the whole
+    /// collection (any token), and none on a trait or a single token.
+    pub async fn collection_wide_offers_page(
+        &self,
+        slug: &str,
+        cursor: Option<&str>,
+    ) -> Result<OffersPage, OpenseaError> {
+        let mut path = format!("/offers/collection/{}?limit=100", encode_query_value(slug));
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
     /// `GET /events/collection/{slug}` — one page of events of `kinds`, newest first, after
     /// `after` (unix seconds) when given; `cursor` is the previous page's `next`.
     pub async fn collection_events(

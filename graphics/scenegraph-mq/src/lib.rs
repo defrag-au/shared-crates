@@ -40,12 +40,15 @@
 
 mod look;
 mod resident;
+mod rooms;
 mod shadow;
 
 pub use look::{
-    aces, agx_punchy, Ambient, Bloom, Fog, Glass, Glow, Grade, Haze, Lighting, Look, Mirror,
-    Shadows, Sheen, Specular, Tone, ToneCurve, Wear,
+    aces, agx_punchy, Ambient, Bloom, BloomSpread, Fog, Glass, Glow, Grade, Haze, Lighting, Look,
+    Mirror, Shadows, Sheen, Specular, Tone, ToneCurve, Wear,
 };
+pub use rooms::{Clip, Room};
+use rooms::{RoomCache, View, Window};
 
 use std::collections::HashMap;
 
@@ -1310,9 +1313,23 @@ impl LookPrograms {
     }
 }
 
+/// A half-size target with depth, for a room's reflection in its mirror.
+fn reflection_target(w: u32, h: u32) -> RenderTarget {
+    let target = render_target_ex(
+        (w / 2).max(1),
+        (h / 2).max(1),
+        RenderTargetParams {
+            sample_count: 1,
+            depth: true,
+        },
+    );
+    target.texture.set_filter(FilterMode::Linear);
+    target
+}
+
 /// The targets a look draws through, at one frame size: the scene (with
-/// depth, optionally multisampled), two half-size ping-pong targets for the
-/// bloom, and a half-size one with depth for the mirror's reflection.
+/// depth, optionally multisampled) and two half-size ping-pong targets for
+/// the bloom.
 #[derive(Clone)]
 struct PostTargets {
     w: u32,
@@ -1321,7 +1338,6 @@ struct PostTargets {
     scene: RenderTarget,
     half_a: RenderTarget,
     half_b: RenderTarget,
-    reflection: RenderTarget,
 }
 
 impl PostTargets {
@@ -1344,15 +1360,6 @@ impl PostTargets {
             t.texture.set_filter(FilterMode::Linear);
             t
         };
-        let reflection = render_target_ex(
-            (w / 2).max(1),
-            (h / 2).max(1),
-            RenderTargetParams {
-                sample_count: 1,
-                depth: true,
-            },
-        );
-        reflection.texture.set_filter(FilterMode::Linear);
         PostTargets {
             w,
             h,
@@ -1360,7 +1367,6 @@ impl PostTargets {
             scene,
             half_a: half(),
             half_b: half(),
-            reflection,
         }
     }
 }
@@ -1412,20 +1418,6 @@ fn post_pass(material: &Material, src: &Texture2D, dst: Option<&RenderTarget>) {
         texture: Some(src.clone()),
     });
     gl_use_default_material();
-}
-
-/// The fragment program's uniforms for this list, look and pass. `size` is
-/// the frame's, in pixels — what the main pass's `gl_FragCoord` divides by
-/// to find its pixel in the reflection.
-fn set_lit_uniforms(
-    material: &Material,
-    lights: &Lights,
-    list: &DrawList,
-    look: &Look,
-    pass: Pass,
-    target: &TargetState,
-) {
-    LitValues::of(lights, list, look, pass, target).set_on(material);
 }
 
 /// What a look frame's lit passes need to know beyond the list and look:
@@ -1947,14 +1939,35 @@ impl Plan {
 
 /// What every scene pass of one look frame shares.
 struct Frame<'a> {
-    list: &'a DrawList,
-    look: &'a Look,
-    /// The fragment program's lights; `None` under vertex lighting.
-    lights: Option<&'a Lights>,
     images: &'a Images,
     fonts: &'a Fonts,
     lighting: Lighting,
-    target: TargetState,
+}
+
+/// A room's draw calls in one pass, and what they are lit by.
+struct RoomCalls {
+    opaque: Vec<resident::Call>,
+    sorted: Vec<resident::Call>,
+    /// The programs' whole uniform blocks.
+    lit: Vec<f32>,
+    msdf: Vec<f32>,
+    reflection: macroquad::miniquad::TextureId,
+    shadows: macroquad::miniquad::TextureId,
+    window: Window,
+}
+
+impl RoomCalls {
+    fn segment<'a>(&'a self, room: usize, calls: &'a [resident::Call]) -> resident::Segment<'a> {
+        resident::Segment {
+            room,
+            calls,
+            lit: &self.lit,
+            msdf: &self.msdf,
+            reflection: self.reflection,
+            shadows: self.shadows,
+            window: self.window,
+        }
+    }
 }
 
 /// The spot shadow atlas ([`Shadows`]) and what it was drawn from.
@@ -1990,6 +2003,17 @@ impl ShadowAtlas {
     }
 }
 
+/// What a room's spot shadow atlas is to this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtlasState {
+    /// None: the look casts no shadows, or nothing here can.
+    Off,
+    /// Drawn by an earlier frame, and still this list's.
+    Held,
+    /// Drawn this frame.
+    Baked,
+}
+
 /// The last time the shadow atlas was drawn: what went into it and the CPU
 /// it took to record (the GPU's share lands in that frame's wall time).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2019,15 +2043,14 @@ pub struct Renderer {
     /// The raw pipelines for resident geometry: `None` until first tried,
     /// `Some(None)` where they would not build.
     resident_programs: Option<Option<resident::Programs>>,
-    /// The last fragment-lit plan, uploaded.
-    resident: Option<resident::Resident>,
-    /// The last dynamic list's fragment-lit plan, in streamed buffers.
-    streamed: Option<resident::Streamed>,
+    /// What each room of the last look frame keeps, by [`Room::id`].
+    rooms: HashMap<u64, RoomCache>,
+    /// This frame's GL draw calls and indices so far, over its passes.
+    calls: u32,
+    drawn_indices: u32,
     /// The shadow pass's raw pipeline: `None` until first tried, `Some(None)`
     /// where it would not build.
     shadow_program: Option<Option<macroquad::miniquad::Pipeline>>,
-    shadows: Option<ShadowAtlas>,
-    shadow_bake: Option<ShadowBake>,
     /// Draw a fragment-lit look through macroquad's batch, re-uploading the
     /// geometry every pass, instead of from resident buffers — for comparing
     /// the two, in pictures and in `--bench` numbers.
@@ -2060,6 +2083,11 @@ pub struct SubmitStats {
     /// ([`Renderer::draw_layers_look`]): what streams when it moves.
     pub dynamic: u32,
     pub dynamic_verts: u32,
+    /// GL draw calls issued over every scene pass, and the indices they
+    /// drew: neighbouring draws share a call, and a pass leaves out what it
+    /// cannot see. 0 through macroquad's batch, which makes its own.
+    pub calls: u32,
+    pub drawn_indices: u32,
     /// The frame's size in pixels: the scene target's.
     pub frame: (u32, u32),
     /// The spot shadow atlas's last drawing, while the look has shadows.
@@ -2081,9 +2109,24 @@ impl SubmitStats {
             uploaded_verts: verts,
             dynamic: 0,
             dynamic_verts: 0,
+            calls: 0,
+            drawn_indices: 0,
             frame: (0, 0),
             shadow: None,
         }
+    }
+
+    /// Count another room of the same frame in with these.
+    fn gather(&mut self, room: &SubmitStats) {
+        self.draws += room.draws;
+        self.verts += room.verts;
+        self.indices += room.indices;
+        self.translucent += room.translucent;
+        self.uploaded += room.uploaded;
+        self.uploaded_verts += room.uploaded_verts;
+        self.dynamic += room.dynamic;
+        self.dynamic_verts += room.dynamic_verts;
+        self.resident &= room.resident;
     }
 
     /// These stats with a dynamic set's drawn in as well.
@@ -2101,7 +2144,9 @@ impl SubmitStats {
     /// draws the whole plan; `geo=rebuild` re-uploads it on each,
     /// `geo=resident` only when `uploaded` says so. `dynamic=` is the
     /// dynamic list's share of the draws, `dynamic_verts=` of the vertices.
-    /// `frame=` is the scene target's size. With shadows a `shadow` line
+    /// `frame=` is the scene target's size. From resident buffers an `issued`
+    /// line follows: the GL draw calls made over every pass and the indices
+    /// they drew, after joining and culling. With shadows a `shadow` line
     /// follows: the atlas's last drawing (`spots= casters= tris= size=` and
     /// the CPU `us=` to record it).
     pub fn dump(&self) -> String {
@@ -2121,6 +2166,12 @@ impl SubmitStats {
             self.dynamic,
             self.dynamic_verts,
         );
+        if self.calls > 0 {
+            out.push_str(&format!(
+                "issued calls={} idx={}\n",
+                self.calls, self.drawn_indices
+            ));
+        }
         if let Some(s) = &self.shadow {
             out.push_str(&format!(
                 "shadow spots={} casters={} tris={} size={} us={}\n",
@@ -2231,13 +2282,41 @@ impl Renderer {
             }
             return;
         }
+        let room = Room {
+            id: 0,
+            list,
+            dynamic,
+            look,
+            portal: None,
+        };
+        self.draw_rooms_look(&[room], images, fonts, target, aspect, clear, look, None);
+    }
+
+    /// Draw several lists as one frame, each lit by its own lamps and look
+    /// ([`Room`]), under one `look` for what a frame has one of. Every
+    /// room's opaque draws go first, then the translucent ones, a room at a
+    /// time in the order given: list the far rooms first. `clip` narrows the
+    /// depths the frame sees; every room's camera must be the one eye, in
+    /// the room's own coordinates. Where the fragment programs do not build
+    /// the rooms draw one after another, without their portals.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rooms_look(
+        &mut self,
+        rooms: &[Room<'_>],
+        images: &Images,
+        fonts: &Fonts,
+        target: Option<&RenderTarget>,
+        aspect: f32,
+        clear: Option<Color>,
+        look: &Look,
+        clip: Option<Clip>,
+    ) {
         let programs = self.look_programs.get_or_insert_with(LookPrograms::build);
         let lighting = match (look.lighting, &programs.lit, &programs.lit_translucent) {
             (Lighting::Fragment, Some(_), Some(_)) => Lighting::Fragment,
             _ => Lighting::Vertex,
         };
-        let mirrored = lighting == Lighting::Fragment
-            && look.mirror.is_some()
+        let mirrors = lighting == Lighting::Fragment
             && programs.mirror.is_some()
             && programs.mirror_translucent.is_some();
         let post = match (&programs.bright, &programs.blur, &programs.composite) {
@@ -2260,21 +2339,10 @@ impl Renderer {
                 )
             }
         };
-        let lights = (lighting == Lighting::Fragment)
-            .then(|| Lights::of_up_to(list, look.point_lights.min(LOOK_POINT_LIGHTS)));
         // The scene target keeps light past white for the tone curve: only
         // where the composite will undo it, and only what the fragment
         // programs write.
         let encode = lighting == Lighting::Fragment && look.tone.is_some() && post.is_some();
-        // The lit programs and what they sample, held past `programs`'
-        // borrow of `self`.
-        let lit_materials = [
-            (programs.lit.clone(), Pass::Main),
-            (programs.lit_translucent.clone(), Pass::Main),
-            (programs.mirror.clone(), Pass::Mirror),
-            (programs.mirror_translucent.clone(), Pass::Mirror),
-        ];
-        let samplers = [programs.lit.clone(), programs.lit_translucent.clone()];
         if let Some(m) = &programs.msdf {
             m.set_uniform(
                 "Encode",
@@ -2308,172 +2376,135 @@ impl Renderer {
             let before: u64 = phases.iter().map(|(_, us)| us).sum();
             phases.push((name, now.saturating_sub(before)));
         };
+        // What each room kept from the last frame it was in; a room this one
+        // leaves out lets its buffers go.
+        let mut held = std::mem::take(&mut self.rooms);
+        let mut views: Vec<View> = rooms
+            .iter()
+            .map(|room| {
+                let matrix = rooms::view_proj(room.list, aspect, clip);
+                View {
+                    room: *room,
+                    cache: held.remove(&room.id).unwrap_or_default(),
+                    lights: (lighting == Lighting::Fragment).then(|| {
+                        Lights::of_up_to(room.list, room.look.point_lights.min(LOOK_POINT_LIGHTS))
+                    }),
+                    geometry: FrameGeometry::Batched(Plan::default()),
+                    matrix,
+                    window: Window::of(room.portal, &matrix, (w, h)),
+                    target: TargetState {
+                        size: (w, h),
+                        shadows: false,
+                        encode,
+                    },
+                    seen: None,
+                }
+            })
+            .collect();
+        for cache in held.into_values() {
+            // SAFETY: macroquad's own context, on the render thread, between
+            // passes, with no other borrow of it held.
+            cache.release(unsafe { get_internal_gl() }.quad_context);
+        }
+        self.calls = 0;
+        self.drawn_indices = 0;
         // Fragment-lit geometry draws from resident buffers, re-uploaded only
         // when the list's geometry changes; otherwise (vertex lighting, a
         // backend the raw programs will not build on, or `batched`) the plan
         // goes through macroquad's batch, re-uploaded every pass.
-        let uploaded = match lights {
-            Some(_) => self.ensure_resident(list, fonts),
-            None => None,
-        };
-        let (geometry, mut stats) = match (uploaded, &self.resident) {
-            (Some((draws, verts)), Some(resident)) => {
-                let mut stats = resident.stats.clone();
-                stats.uploaded = draws;
-                stats.uploaded_verts = verts;
-                if let Some(dynamic) = dynamic {
-                    let sent = self.ensure_streamed(dynamic, fonts);
-                    let streamed = &self.streamed.as_ref().expect("just streamed").stats;
-                    stats = stats.with_dynamic(streamed);
-                    if sent > 0 {
-                        stats.uploaded += streamed.draws;
-                        stats.uploaded_verts += sent;
-                    }
-                }
-                (
-                    FrameGeometry::Resident {
-                        dynamic: dynamic.is_some(),
-                    },
-                    stats,
-                )
-            }
-            _ => {
-                let mut plan = plan_with(list, fonts, lighting);
-                let mut stats = SubmitStats::of(&plan);
-                if let Some(dynamic) = dynamic {
-                    let moving = plan_with(dynamic, fonts, lighting);
-                    let of = SubmitStats::of(&moving);
-                    plan = Plan::layered(moving, plan);
-                    stats = SubmitStats::of(&plan);
-                    stats.dynamic = of.draws;
-                    stats.dynamic_verts = of.verts;
-                }
-                (FrameGeometry::Batched(plan), stats)
-            }
-        };
-        mark("plan", &mut phases);
-        // The spot shadow atlas: drawn when the static list's geometry (and
-        // so its lamps) changes, reused every other frame.
-        let shadowed = match &lights {
-            Some(lights) => {
-                let (ready, baked) = self.ensure_shadows(list, fonts, images, lights, look);
-                if baked {
-                    mark("shadow", &mut phases);
-                }
-                ready
-            }
-            None => false,
-        };
-        stats.shadow = if shadowed {
-            self.shadow_bake.clone()
-        } else {
-            None
-        };
+        let mut stats = SubmitStats::of(&Plan::default());
+        stats.resident = true;
         stats.frame = (w, h);
-        let state = TargetState {
-            size: (w, h),
-            shadows: shadowed,
-            encode,
-        };
-        if let Some(lights) = &lights {
-            let atlas = self
-                .shadows
-                .as_ref()
-                .filter(|_| shadowed)
-                .map(|a| a.target.texture.clone());
-            for (material, pass) in &lit_materials {
-                if let Some(material) = material {
-                    set_lit_uniforms(material, lights, list, look, *pass, &state);
-                    if let Some(atlas) = &atlas {
-                        material.set_texture("ShadowMap", atlas.clone());
-                    }
-                }
+        let visible = |view: &View| view.window != Window::Hidden;
+        for view in views.iter_mut().filter(|v| visible(v)) {
+            stats.gather(&self.ensure_geometry(view, fonts, lighting));
+        }
+        mark("plan", &mut phases);
+        // The spot shadow atlases: each drawn when its static list's geometry
+        // (and so its lamps) changes, reused every other frame.
+        let mut any_baked = false;
+        for view in views.iter_mut().filter(|v| visible(v)) {
+            let atlas = self.ensure_shadows(view, fonts, images);
+            view.target.shadows = atlas != AtlasState::Off;
+            any_baked |= atlas == AtlasState::Baked;
+            if view.target.shadows && stats.shadow.is_none() {
+                stats.shadow = view.cache.shadow_bake.clone();
             }
         }
-        let matrix = view_proj_glam(list, aspect);
+        if any_baked {
+            mark("shadow", &mut phases);
+        }
         let frame = Frame {
-            list,
-            look,
-            lights: lights.as_ref(),
             images,
             fonts,
             lighting,
-            target: state,
-        };
-
-        let targets = if post.is_some() || mirrored {
-            Some(match &self.post {
-                Some(t) if t.w == w && t.h == h && t.msaa == look.msaa => t.clone(),
-                _ => {
-                    let fresh = PostTargets::new(w, h, look.msaa);
-                    self.post = Some(fresh.clone());
-                    fresh
-                }
-            })
-        } else {
-            None
         };
 
         push_camera_state();
-        if let (true, Some(targets), Some(m)) = (mirrored, &targets, look.mirror) {
-            // The scene in the mirror, seen from the same eye: everything
+        let mut any_mirrored = false;
+        for view in views.iter_mut().filter(|v| mirrors && visible(v)) {
+            let Some(m) = view.room.look.mirror else {
+                view.cache.reflection = None;
+                continue;
+            };
+            // The room in the mirror, seen from the same eye: everything
             // above the plane, reflected through it.
-            let mirrored_matrix = matrix * reflection(m.normal, m.offset);
+            let reflection_target = match view.cache.reflection.take() {
+                Some((t, size)) if size == (w, h) => t,
+                _ => reflection_target(w, h),
+            };
+            let mirrored_matrix = view.matrix * reflection(m.normal, m.offset);
             set_camera(&ListCamera {
                 matrix: mirrored_matrix,
-                pass: Some(targets.reflection.render_pass.clone()),
+                pass: Some(reflection_target.render_pass.clone()),
             });
             clear_background(clear.unwrap_or(Color::new(0.0, 0.0, 0.0, 0.0)));
             self.scene_pass(
-                &geometry,
+                std::slice::from_mut(view),
                 &frame,
                 Pass::Mirror,
-                Some(&targets.reflection),
-                mirrored_matrix,
-                None,
+                Some(&reflection_target),
             );
-            for material in samplers.iter().flatten() {
-                material.set_texture("Reflection", targets.reflection.texture.clone());
-            }
-            mark("mirror", &mut phases);
+            view.seen = Some(reflection_target.texture.clone());
+            view.cache.reflection = Some((reflection_target, (w, h)));
             stats.passes += 1;
+            any_mirrored = true;
+        }
+        if any_mirrored {
+            mark("mirror", &mut phases);
         }
 
-        // What the main pass samples as the reflection, when there is one.
-        let seen = match (&targets, mirrored) {
-            (Some(t), true) => Some(t.reflection.texture.clone()),
-            _ => None,
-        };
-        let (Some((bright, blur, composite)), Some(targets)) = (post, targets) else {
-            set_camera(&ListCamera {
-                matrix,
-                pass: target.map(|t| t.render_pass.clone()),
-            });
-            if let Some(c) = clear {
-                clear_background(c);
+        let targets = post.is_some().then(|| match &self.post {
+            Some(t) if t.w == w && t.h == h && t.msaa == look.msaa => t.clone(),
+            _ => {
+                let fresh = PostTargets::new(w, h, look.msaa);
+                self.post = Some(fresh.clone());
+                fresh
             }
-            self.scene_pass(&geometry, &frame, Pass::Main, target, matrix, seen.as_ref());
-            mark("scene", &mut phases);
+        });
+        // The rooms' one target: the post chain's, or the caller's.
+        let into = targets.as_ref().map(|t| &t.scene).or(target);
+        set_camera(&ListCamera {
+            matrix: views.first().map_or(GMat4::IDENTITY, |v| v.matrix),
+            pass: into.map(|t| t.render_pass.clone()),
+        });
+        match (clear, &targets) {
+            (Some(c), _) => clear_background(c),
+            (None, Some(_)) => clear_background(Color::new(0.0, 0.0, 0.0, 0.0)),
+            (None, None) => {}
+        }
+        self.scene_pass(&mut views, &frame, Pass::Main, into);
+        mark("scene", &mut phases);
+        self.rooms = views.into_iter().map(|v| (v.room.id, v.cache)).collect();
+
+        let (Some((bright, blur, composite)), Some(targets)) = (post, targets) else {
             pop_camera_state();
+            stats.calls = self.calls;
+            stats.drawn_indices = self.drawn_indices;
             stats.phases = phases;
             self.last = stats;
             return;
         };
-
-        set_camera(&ListCamera {
-            matrix,
-            pass: Some(targets.scene.render_pass.clone()),
-        });
-        clear_background(clear.unwrap_or(Color::new(0.0, 0.0, 0.0, 0.0)));
-        self.scene_pass(
-            &geometry,
-            &frame,
-            Pass::Main,
-            Some(&targets.scene),
-            matrix,
-            seen.as_ref(),
-        );
-        mark("scene", &mut phases);
 
         let intensity = match look.bloom {
             Some(b) => {
@@ -2484,9 +2515,18 @@ impl Renderer {
                 // the radius, in half-resolution pixels.
                 let (hw, hh) = ((w / 2).max(1) as f32, (h / 2).max(1) as f32);
                 let step = (b.radius * hh / 4.0).max(0.5);
+                // Issue the queued pass before turning the next one.
+                let settle = || match b.spread {
+                    BloomSpread::Across => {}
+                    // SAFETY: macroquad's own context on the render thread,
+                    // with no other borrow of it held.
+                    BloomSpread::Round => unsafe { get_internal_gl() }.flush(),
+                };
                 for _ in 0..2 {
+                    settle();
                     blur.set_uniform("Step", Vec4::new(step / hw, 0.0, 0.0, 0.0));
                     post_pass(&blur, &targets.half_a.texture, Some(&targets.half_b));
+                    settle();
                     blur.set_uniform("Step", Vec4::new(0.0, step / hh, 0.0, 0.0));
                     post_pass(&blur, &targets.half_b.texture, Some(&targets.half_a));
                 }
@@ -2516,6 +2556,8 @@ impl Renderer {
         post_pass(&composite, &targets.scene.texture, target);
         mark("post", &mut phases);
         pop_camera_state();
+        stats.calls = self.calls;
+        stats.drawn_indices = self.drawn_indices;
         stats.phases = phases;
         self.last = stats;
     }
@@ -2529,11 +2571,59 @@ impl Renderer {
         &self.last
     }
 
+    /// Ready a room's geometry to draw from, and say what it submits.
+    fn ensure_geometry(
+        &mut self,
+        view: &mut View,
+        fonts: &Fonts,
+        lighting: Lighting,
+    ) -> SubmitStats {
+        let (list, dynamic) = (view.room.list, view.room.dynamic);
+        view.cache.sorted_fresh = false;
+        let uploaded = match view.lights {
+            Some(_) => self.ensure_resident(&mut view.cache, list, fonts),
+            None => None,
+        };
+        if let (Some((draws, verts)), Some(resident)) = (uploaded, &view.cache.resident) {
+            let mut stats = resident.stats.clone();
+            stats.uploaded = draws;
+            stats.uploaded_verts = verts;
+            if let Some(dynamic) = dynamic {
+                let streamed = view.cache.streamed.get_or_insert_with(Default::default);
+                let sent = Self::ensure_streamed(streamed, dynamic, fonts);
+                stats = stats.with_dynamic(&streamed.stats);
+                if sent > 0 {
+                    stats.uploaded += streamed.stats.draws;
+                    stats.uploaded_verts += sent;
+                }
+            }
+            view.geometry = FrameGeometry::Resident {
+                dynamic: dynamic.is_some(),
+            };
+            return stats;
+        }
+        let mut plan = plan_with(list, fonts, lighting);
+        let mut stats = SubmitStats::of(&plan);
+        if let Some(dynamic) = dynamic {
+            let moving = plan_with(dynamic, fonts, lighting);
+            let of = SubmitStats::of(&moving);
+            plan = Plan::layered(moving, plan);
+            stats = SubmitStats::of(&plan);
+            stats.dynamic = of.draws;
+            stats.dynamic_verts = of.verts;
+        }
+        view.geometry = FrameGeometry::Batched(plan);
+        stats
+    }
+
     /// Stream `dynamic`'s fragment-lit plan, unless the pages already hold
     /// its geometry. The vertices sent (0 when they did). Call after
     /// [`Self::ensure_resident`] said resident drawing is on.
-    fn ensure_streamed(&mut self, dynamic: &DrawList, fonts: &Fonts) -> u32 {
-        let streamed = self.streamed.get_or_insert_with(Default::default);
+    fn ensure_streamed(
+        streamed: &mut resident::Streamed,
+        dynamic: &DrawList,
+        fonts: &Fonts,
+    ) -> u32 {
         if streamed.geometry == Some(dynamic.geometry) {
             return 0;
         }
@@ -2547,7 +2637,12 @@ impl Renderer {
     /// Keep `list`'s fragment-lit plan resident. `Some((draws, vertices))`
     /// uploaded — 0 when the geometry was already up — or `None` where
     /// resident drawing is off (`batched`) or its programs would not build.
-    fn ensure_resident(&mut self, list: &DrawList, fonts: &Fonts) -> Option<(u32, u32)> {
+    fn ensure_resident(
+        &mut self,
+        cache: &mut RoomCache,
+        list: &DrawList,
+        fonts: &Fonts,
+    ) -> Option<(u32, u32)> {
         if self.batched {
             return None;
         }
@@ -2558,7 +2653,7 @@ impl Renderer {
             resident::Programs::build(unsafe { get_internal_gl() }.quad_context)
         });
         programs.as_ref()?;
-        if self
+        if cache
             .resident
             .as_ref()
             .is_some_and(|r| r.geometry == list.geometry)
@@ -2567,43 +2662,35 @@ impl Renderer {
         }
         let plan = plan_with(list, fonts, Lighting::Fragment);
         let gl = unsafe { get_internal_gl() };
-        if let Some(old) = self.resident.take() {
+        if let Some(old) = cache.resident.take() {
             old.release(gl.quad_context);
         }
         let fresh = resident::Resident::upload(gl.quad_context, list.geometry, &plan);
         let uploaded = (fresh.draws.len() as u32, fresh.stats.verts);
-        self.resident = Some(fresh);
+        cache.resident = Some(fresh);
         Some(uploaded)
     }
 
     /// Keep the spot shadow atlas drawn for `list`: redrawn only when the
     /// list's geometry fingerprint (which covers its lamps) or the tile size
-    /// changes. `(ready, baked)`: whether the atlas holds this list's
-    /// shadows, and whether it was drawn this call. The casters are the
-    /// resident draws that cast; under `batched` the static plan is uploaded
-    /// for the drawing and released after it.
-    fn ensure_shadows(
-        &mut self,
-        list: &DrawList,
-        fonts: &Fonts,
-        images: &Images,
-        lights: &Lights,
-        look: &Look,
-    ) -> (bool, bool) {
-        let Some(sh) = look.shadows else {
-            return (false, false);
+    /// changes. The casters are the resident draws that cast; under `batched`
+    /// the static plan is uploaded for the drawing and released after it.
+    fn ensure_shadows(&mut self, view: &mut View, fonts: &Fonts, images: &Images) -> AtlasState {
+        let (list, cache) = (view.room.list, &mut view.cache);
+        let (Some(sh), Some(lights)) = (view.room.look.shadows, &view.lights) else {
+            return AtlasState::Off;
         };
         let frames = lights.shadow_frames();
         if frames.iter().all(Option::is_none) {
-            return (false, false);
+            return AtlasState::Off;
         }
         let size = sh.size.clamp(64, 2048);
-        if self
+        if cache
             .shadows
             .as_ref()
             .is_some_and(|a| a.geometry == list.geometry && a.size == size)
         {
-            return (true, false);
+            return AtlasState::Held;
         }
         // SAFETY (each `get_internal_gl` here): macroquad's own context, on
         // the render thread, between passes, with no other borrow of it held.
@@ -2611,14 +2698,14 @@ impl Renderer {
             .shadow_program
             .get_or_insert_with(|| shadow::build(unsafe { get_internal_gl() }.quad_context));
         let Some(pipeline) = pipeline else {
-            return (false, false);
+            return AtlasState::Off;
         };
         let clock = scenegraph::Stopwatch::start();
-        let mut atlas = match self.shadows.take() {
+        let mut atlas = match cache.shadows.take() {
             Some(a) if a.size == size => a,
             _ => ShadowAtlas::new(size),
         };
-        let held = self
+        let held = cache
             .resident
             .as_ref()
             .is_some_and(|r| r.geometry == list.geometry);
@@ -2632,7 +2719,7 @@ impl Renderer {
         });
         let source = match &temporary {
             Some(t) => t,
-            None => self.resident.as_ref().expect("held"),
+            None => cache.resident.as_ref().expect("held"),
         };
         let casting: Vec<(Option<String>, shadow::Caster)> = source
             .draws
@@ -2674,115 +2761,55 @@ impl Renderer {
             t.release(gl.quad_context);
         }
         atlas.geometry = list.geometry;
-        self.shadow_bake = Some(ShadowBake {
+        cache.shadow_bake = Some(ShadowBake {
             spots: frames.iter().flatten().count() as u32,
             casters: casters.len() as u32,
             tris: casters.iter().map(|c| c.count as u32 / 3).sum(),
             size,
             us: clock.us(),
         });
-        self.shadows = Some(atlas);
-        (true, true)
+        cache.shadows = Some(atlas);
+        AtlasState::Baked
     }
 
-    /// One scene pass — the reflection or the frame — into `target` (the
-    /// window when `None`), which the caller has set as the camera's pass
-    /// and cleared. `matrix` is the pass's view-projection; `seen` is the
-    /// reflection the main pass samples.
+    /// One scene pass — a room's reflection or the whole frame — into
+    /// `target` (the window when `None`), which the caller has set as the
+    /// camera's pass and cleared. Rooms on resident buffers go in one raw
+    /// pass, every room's opaque calls before any room's sorted ones.
     fn scene_pass(
         &mut self,
-        geometry: &FrameGeometry,
+        views: &mut [View],
         frame: &Frame<'_>,
         pass: Pass,
         target: Option<&RenderTarget>,
-        matrix: GMat4,
-        seen: Option<&Texture2D>,
     ) {
-        let eye = frame.list.camera.eye;
-        let lights = match (geometry, frame.lights) {
-            (FrameGeometry::Batched(plan), _) => {
-                self.submit_look(
-                    plan,
-                    frame.fonts,
-                    frame.images,
-                    frame.lighting,
-                    frame.look,
-                    eye,
-                    pass,
-                );
-                return;
+        let mut ready: Vec<RoomCalls> = Vec::new();
+        for view in views.iter_mut().filter(|v| v.window != Window::Hidden) {
+            match &view.geometry {
+                FrameGeometry::Batched(_) => self.submit_view(view, frame, pass, target),
+                FrameGeometry::Resident { .. } => {
+                    ready.extend(self.room_calls(view, frame, pass));
+                }
             }
-            // Resident geometry is only uploaded for fragment lighting.
-            (FrameGeometry::Resident { .. }, Some(lights)) => lights,
-            (FrameGeometry::Resident { .. }, None) => return,
-        };
-        let with_dynamic = matches!(geometry, FrameGeometry::Resident { dynamic: true });
-        let (Some(resident), Some(Some(programs))) =
-            (self.resident.take(), self.resident_programs.take())
-        else {
+        }
+        let Some(Some(programs)) = self.resident_programs else {
             return;
         };
-        let streamed = if with_dynamic {
-            self.streamed.take()
-        } else {
-            None
-        };
-        let look = frame.look;
-        // One sequence to order, as `Plan::layered` lays it out: dynamic
-        // opaque, static, dynamic translucent.
-        let moving = || streamed.iter().flat_map(|s| s.draws.iter());
-        let draws: Vec<&resident::Draw> = moving()
-            .filter(|d| !d.translucent)
-            .chain(resident.draws.iter())
-            .chain(moving().filter(|d| d.translucent))
-            .collect();
-        let names: Vec<&str> = draws.iter().map(|d| d.name.as_str()).collect();
-        let clear: Vec<bool> = draws
+        if ready.is_empty() {
+            return;
+        }
+        let segments: Vec<resident::Segment> = ready
             .iter()
-            .map(|d| look.sort_translucent && !d.sdf && d.translucent)
+            .enumerate()
+            .map(|(room, r)| r.segment(room, &r.opaque))
+            .chain(
+                ready
+                    .iter()
+                    .enumerate()
+                    .map(|(room, r)| r.segment(room, &r.sorted)),
+            )
+            .filter(|s| !s.calls.is_empty())
             .collect();
-        let bounds = |name: &str| {
-            resident
-                .boxes
-                .get(name)
-                .or_else(|| streamed.as_ref().and_then(|s| s.boxes.get(name)))
-                .copied()
-        };
-        let order: Vec<usize> = draw_order(&names, &clear, |name| {
-            bounds(name).map_or(0.0, |b| box_gap(b, eye))
-        })
-        .into_iter()
-        .map(|(index, _)| index)
-        // Labels stay out of the reflection (see `submit_look`).
-        .filter(|&index| !(pass == Pass::Mirror && draws[index].sdf))
-        .collect();
-        // Textures resolve before the raw pass opens: a first sight of a key
-        // uploads it through macroquad.
-        let ordered: Vec<(&resident::Draw, _)> = order
-            .iter()
-            .map(|&index| {
-                let d = draws[index];
-                let texture = match (&d.key, d.sdf) {
-                    (Some(k), true) => self.atlas_texture(k, frame.fonts),
-                    (Some(k), false) => self.image_texture(k, frame.images),
-                    (None, _) => None,
-                };
-                (d, texture.map_or(programs.white, |t| t.raw_miniquad_id()))
-            })
-            .collect();
-        let mut lit = resident::camera_block(matrix);
-        LitValues::of(lights, frame.list, look, pass, &frame.target).pack(&mut lit);
-        let mut msdf = resident::camera_block(matrix);
-        let encode = if frame.target.encode { 1.0 } else { 0.0 };
-        msdf.extend_from_slice(&[encode, 0.0, 0.0, 0.0]);
-        let reflection = match (pass, seen) {
-            (Pass::Main, Some(t)) => t.raw_miniquad_id(),
-            _ => programs.white,
-        };
-        let shadows = match (&self.shadows, frame.target.shadows) {
-            (Some(a), true) => a.target.texture.raw_miniquad_id(),
-            _ => programs.white,
-        };
         // SAFETY: macroquad's own context on the render thread. The flush
         // records anything macroquad still holds for this pass (its clear
         // is immediate) so the raw draws land after it.
@@ -2792,17 +2819,192 @@ impl Renderer {
             gl.quad_context,
             &programs,
             target.map(|t| t.render_pass.raw_miniquad_id()),
-            &ordered,
-            &lit,
-            &msdf,
-            reflection,
-            shadows,
+            &segments,
         );
-        self.resident = Some(resident);
-        if streamed.is_some() {
-            self.streamed = streamed;
+        for call in segments.iter().flat_map(|s| s.calls) {
+            self.calls += 1;
+            self.drawn_indices += call.count as u32;
         }
-        self.resident_programs = Some(Some(programs));
+    }
+
+    /// A room's pass through macroquad's batch, flushed before the next
+    /// room changes the programs' lamps.
+    fn submit_view(
+        &mut self,
+        view: &View,
+        frame: &Frame<'_>,
+        pass: Pass,
+        target: Option<&RenderTarget>,
+    ) {
+        let FrameGeometry::Batched(plan) = &view.geometry else {
+            return;
+        };
+        let (list, look) = (view.room.list, view.room.look);
+        if let (Some(lights), Some(programs)) = (&view.lights, &self.look_programs) {
+            let materials = match pass {
+                Pass::Main => [&programs.lit, &programs.lit_translucent],
+                Pass::Mirror => [&programs.mirror, &programs.mirror_translucent],
+            };
+            for material in materials.into_iter().flatten() {
+                LitValues::of(lights, list, look, pass, &view.target).set_on(material);
+                if let Some(atlas) = view.cache.shadows.as_ref().filter(|_| view.target.shadows) {
+                    material.set_texture("ShadowMap", atlas.target.texture.clone());
+                }
+                if let (Pass::Main, Some(seen)) = (pass, &view.seen) {
+                    material.set_texture("Reflection", seen.clone());
+                }
+            }
+        }
+        let matrix = match (pass, look.mirror) {
+            (Pass::Mirror, Some(m)) => view.matrix * reflection(m.normal, m.offset),
+            _ => view.matrix,
+        };
+        set_camera(&ListCamera {
+            matrix,
+            pass: target.map(|t| t.render_pass.clone()),
+        });
+        self.submit_look(
+            plan,
+            frame.fonts,
+            frame.images,
+            frame.lighting,
+            look,
+            list.camera.eye,
+            pass,
+        );
+        // SAFETY: flushes macroquad's own pending batches on its own
+        // context, on the render thread.
+        unsafe { get_internal_gl() }.flush();
+    }
+
+    /// The draw calls a room on resident buffers makes in a pass, and the
+    /// uniforms they are lit by.
+    fn room_calls(&mut self, view: &mut View, frame: &Frame<'_>, pass: Pass) -> Option<RoomCalls> {
+        // Resident geometry is only uploaded for fragment lighting.
+        let lights = view.lights.as_ref()?;
+        let Some(Some(programs)) = self.resident_programs else {
+            return None;
+        };
+        let (list, look) = (view.room.list, view.room.look);
+        let matrix = match (pass, look.mirror) {
+            (Pass::Mirror, Some(m)) => view.matrix * reflection(m.normal, m.offset),
+            _ => view.matrix,
+        };
+        let eye = list.camera.eye;
+        let RoomCache {
+            resident,
+            streamed,
+            sorted,
+            sorted_fresh,
+            shadows,
+            ..
+        } = &mut view.cache;
+        let resident = resident.as_ref()?;
+        let streamed = streamed
+            .as_ref()
+            .filter(|_| matches!(view.geometry, FrameGeometry::Resident { dynamic: true }));
+        // One sequence to order, as `Plan::layered` lays it out: dynamic
+        // opaque, static, dynamic translucent.
+        let moving = || streamed.iter().flat_map(|s| s.draws.iter());
+        let draws: Vec<&resident::Draw> = moving()
+            .filter(|d| !d.translucent)
+            .chain(resident.draws.iter())
+            .chain(moving().filter(|d| d.translucent))
+            .collect();
+        let sorts = |d: &resident::Draw| look.sort_translucent && !d.sdf && d.translucent;
+        // The sorted draws go out once a frame, with its first pass: both
+        // passes sort from the same eye.
+        if !*sorted_fresh {
+            let names: Vec<&str> = draws.iter().map(|d| d.name.as_str()).collect();
+            let clear: Vec<bool> = draws.iter().map(|d| sorts(d)).collect();
+            let bounds = |name: &str| {
+                resident
+                    .boxes
+                    .get(name)
+                    .or_else(|| streamed.and_then(|s| s.boxes.get(name)))
+                    .copied()
+            };
+            let order = draw_order(&names, &clear, |name| {
+                bounds(name).map_or(0.0, |b| box_gap(b, eye))
+            });
+            let see_through: Vec<(&resident::Draw, _)> = order
+                .into_iter()
+                .filter(|&(_, clear)| clear)
+                .map(|(index, _)| {
+                    let d = draws[index];
+                    (d, self.draw_texture(d, frame, programs.white))
+                })
+                .collect();
+            // SAFETY: macroquad's own context on the render thread,
+            // between passes, with no other borrow of it held.
+            let gl = unsafe { get_internal_gl() };
+            sorted.upload(gl.quad_context, &see_through);
+            *sorted_fresh = true;
+        }
+        // What a pass cannot show is left out of it: anything wholly past a
+        // side of the view and, from the reflection, anything the program
+        // clips for standing no higher than the mirror — and labels (see
+        // `submit_look`). Textures resolve here, before the raw pass opens:
+        // a first sight of a key uploads it through macroquad.
+        let hidden = |d: &resident::Draw| {
+            let clipped = match (pass, look.mirror) {
+                (Pass::Mirror, Some(m)) => {
+                    d.sdf || resident::reach(&d.bounds, m.normal) - m.offset < m.band
+                }
+                _ => false,
+            };
+            clipped || resident::outside(&d.bounds, &matrix)
+        };
+        let mut calls: Vec<resident::Call> = Vec::new();
+        for d in draws.iter().filter(|d| !sorts(d) && !hidden(d)) {
+            let call = resident::Call {
+                sdf: d.sdf,
+                vertices: d.vertices,
+                indices: d.indices,
+                texture: self.draw_texture(d, frame, programs.white),
+                first: d.first,
+                count: d.count,
+            };
+            resident::join(&mut calls, call);
+        }
+        let mut lit = resident::camera_block(matrix);
+        LitValues::of(lights, list, look, pass, &view.target).pack(&mut lit);
+        let mut msdf = resident::camera_block(matrix);
+        let encode = if view.target.encode { 1.0 } else { 0.0 };
+        msdf.extend_from_slice(&[encode, 0.0, 0.0, 0.0]);
+        Some(RoomCalls {
+            opaque: calls,
+            sorted: sorted.calls.clone(),
+            lit,
+            msdf,
+            reflection: match (pass, &view.seen) {
+                (Pass::Main, Some(t)) => t.raw_miniquad_id(),
+                _ => programs.white,
+            },
+            shadows: match (shadows, view.target.shadows) {
+                (Some(a), true) => a.target.texture.raw_miniquad_id(),
+                _ => programs.white,
+            },
+            window: match pass {
+                Pass::Main => view.window,
+                Pass::Mirror => view.window.halved(),
+            },
+        })
+    }
+
+    /// The texture a resident or streamed draw samples, `white` for none.
+    fn draw_texture(
+        &mut self,
+        d: &resident::Draw,
+        frame: &Frame<'_>,
+        white: macroquad::miniquad::TextureId,
+    ) -> macroquad::miniquad::TextureId {
+        let texture = match (&d.key, d.sdf) {
+            (Some(k), true) => self.atlas_texture(k, frame.fonts),
+            (Some(k), false) => self.image_texture(k, frame.images),
+            (None, _) => None,
+        };
+        texture.map_or(white, |t| t.raw_miniquad_id())
     }
 
     /// Submit a plan under a look: opaque draws in plan order, then — when

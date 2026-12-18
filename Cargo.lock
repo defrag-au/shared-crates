@@ -3768,6 +3768,14 @@ name = "kit-mesh"
 version = "0.1.0"
 
 [[package]]
+name = "kit-parts"
+version = "0.1.0"
+dependencies = [
+ "kit-mesh",
+ "serde",
+]
+
+[[package]]
 name = "koios"
 version = "0.1.0"
 dependencies = [
@@ -7779,6 +7787,13 @@ dependencies = [
  "quick-error 2.0.1",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tile-pyramid"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

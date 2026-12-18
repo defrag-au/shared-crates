@@ -1,7 +1,9 @@
 //! A minimal mesh with a material label per face.
 //!
-//! The four emitters are the whole kernel: extrude a plan, revolve a profile,
-//! sweep a tube, place a quad. A part render and a compound render stand on the
+//! The emitters are the whole kernel: extrude a plan ([`prism`]), revolve a
+//! profile ([`lathe`]), run a cylinder or a cone between two points ([`tube`],
+//! [`frustum`]), sweep a pipe along a path ([`sweep`]), ring an axis
+//! ([`torus`]), place a quad. A part render and a compound render stand on the
 //! same crate so the building designed in isolation and the one that ships are
 //! emitted by the same code.
 
@@ -226,6 +228,129 @@ pub fn tube(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], radius: f32, segments: us
         let (ei, ej) = (end + i as u32, end + j as u32);
         mesh.tri(start_axis, sj, si, label);
         mesh.tri(end_axis, ei, ej, label);
+    }
+}
+
+/// Two unit vectors square to `w` and to each other: the plane a ring is drawn
+/// in when its axis is `w`.
+fn ring_axes(w: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let helper = if w[2].abs() > 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u = normalise(cross(w, helper));
+    (u, cross(w, u))
+}
+
+/// A capped cone between two points, a radius at each: a funnel, a dish, a
+/// nose. A radius of zero closes that end to a point. Unlike [`lathe`], the
+/// axis may lie in any direction.
+pub fn frustum(
+    mesh: &mut Mesh,
+    a: [f32; 3],
+    b: [f32; 3],
+    radius_a: f32,
+    radius_b: f32,
+    segments: usize,
+    label: Label,
+) {
+    let axis = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let length = dot(axis, axis).sqrt();
+    if length < 1e-6 || radius_a < 0.0 || radius_b < 0.0 || segments < 3 {
+        return;
+    }
+    if radius_a < 1e-6 && radius_b < 1e-6 {
+        return;
+    }
+    let (u, v) = ring_axes([axis[0] / length, axis[1] / length, axis[2] / length]);
+    let step = TAU / segments as f32;
+    let ring = |mesh: &mut Mesh, at: [f32; 3], radius: f32| -> u32 {
+        let first = mesh.positions.len() as u32;
+        for i in 0..segments {
+            let (s, c) = (step * i as f32).sin_cos();
+            mesh.vert([
+                at[0] + radius * (c * u[0] + s * v[0]),
+                at[1] + radius * (c * u[1] + s * v[1]),
+                at[2] + radius * (c * u[2] + s * v[2]),
+            ]);
+        }
+        first
+    };
+    let start_axis = mesh.vert(a);
+    let end_axis = mesh.vert(b);
+    // A closed end is its axis point; the side then fans to it and needs no cap.
+    let start = (radius_a >= 1e-6).then(|| ring(mesh, a, radius_a));
+    let end = (radius_b >= 1e-6).then(|| ring(mesh, b, radius_b));
+    for i in 0..segments {
+        let (i, j) = (i as u32, ((i + 1) % segments) as u32);
+        match (start, end) {
+            (Some(s), Some(e)) => {
+                mesh.quad(s + i, s + j, e + j, e + i, label);
+                mesh.tri(start_axis, s + j, s + i, label);
+                mesh.tri(end_axis, e + i, e + j, label);
+            }
+            (Some(s), None) => {
+                mesh.tri(s + i, s + j, end_axis, label);
+                mesh.tri(start_axis, s + j, s + i, label);
+            }
+            (None, Some(e)) => {
+                mesh.tri(start_axis, e + j, e + i, label);
+                mesh.tri(end_axis, e + i, e + j, label);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// A ring of round section about `centre`, square to `axis`: a hoop round a
+/// pipe, a rim on the ground, a band on a tank. `segments` counts the steps
+/// round the ring, then round its section.
+pub fn torus(
+    mesh: &mut Mesh,
+    centre: [f32; 3],
+    axis: [f32; 3],
+    major: f32,
+    minor: f32,
+    segments: [usize; 2],
+    label: Label,
+) {
+    let [major_segments, minor_segments] = segments;
+    if dot(axis, axis) < 1e-12
+        || major <= 0.0
+        || minor <= 0.0
+        || major_segments < 3
+        || minor_segments < 3
+    {
+        return;
+    }
+    let w = normalise(axis);
+    let (u, v) = ring_axes(w);
+    let first = mesh.positions.len() as u32;
+    for i in 0..major_segments {
+        let (s, c) = (TAU * i as f32 / major_segments as f32).sin_cos();
+        let out = [
+            c * u[0] + s * v[0],
+            c * u[1] + s * v[1],
+            c * u[2] + s * v[2],
+        ];
+        for j in 0..minor_segments {
+            let (ms, mc) = (TAU * j as f32 / minor_segments as f32).sin_cos();
+            let reach = major + minor * mc;
+            mesh.vert([
+                centre[0] + out[0] * reach + w[0] * minor * ms,
+                centre[1] + out[1] * reach + w[1] * minor * ms,
+                centre[2] + out[2] * reach + w[2] * minor * ms,
+            ]);
+        }
+    }
+    let at = |i: usize, j: usize| -> u32 {
+        first + ((i % major_segments) * minor_segments + j % minor_segments) as u32
+    };
+    for i in 0..major_segments {
+        for j in 0..minor_segments {
+            mesh.quad(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1), label);
+        }
     }
 }
 
@@ -470,6 +595,48 @@ mod tests {
         let mut mesh = Mesh::default();
         sweep(&mut mesh, &path, 0.1, 6, "pipe");
         assert_eq!(mesh.triangle_count(), 6 * 2 + 2 * 6);
+    }
+
+    #[test]
+    fn a_frustum_keeps_each_radius_at_its_own_end() {
+        let (a, b) = ([1.0, 2.0, 0.5], [2.0, 4.0, 3.0]);
+        let mut mesh = Mesh::default();
+        frustum(&mut mesh, a, b, 0.8, 0.3, 12, "cone");
+        // Two axis points, then a ring of twelve at each end.
+        for i in 0..12 {
+            assert!((distance(mesh.positions[2 + i], a) - 0.8).abs() < 1e-4);
+            assert!((distance(mesh.positions[14 + i], b) - 0.3).abs() < 1e-4);
+        }
+        // Twelve side quads and a twelve-triangle cap at each end.
+        assert_eq!(mesh.triangle_count(), 12 * 2 + 2 * 12);
+    }
+
+    #[test]
+    fn a_frustum_closed_to_a_point_has_no_cap_there() {
+        let mut mesh = Mesh::default();
+        frustum(&mut mesh, [0.0; 3], [0.0, 0.0, 1.0], 0.5, 0.0, 8, "nose");
+        // Eight side triangles to the point and an eight-triangle base.
+        assert_eq!(mesh.triangle_count(), 8 + 8);
+        let mut none = Mesh::default();
+        frustum(&mut none, [0.0; 3], [0.0, 0.0, 1.0], 0.0, 0.0, 8, "nose");
+        assert_eq!(none.positions.len(), 0);
+    }
+
+    #[test]
+    fn a_torus_stays_within_its_two_radii_of_the_axis() {
+        let centre = [3.0, -1.0, 2.0];
+        let axis = normalise([1.0, 1.0, 0.5]);
+        let mut mesh = Mesh::default();
+        torus(&mut mesh, centre, axis, 2.0, 0.25, [24, 8], "hoop");
+        assert_eq!(mesh.triangle_count(), 24 * 8 * 2);
+        for p in &mesh.positions {
+            let d = [p[0] - centre[0], p[1] - centre[1], p[2] - centre[2]];
+            let along = dot(d, axis);
+            let out = (dot(d, d) - along * along).sqrt();
+            // Every vertex lies on the section's circle about the ring.
+            let section = ((out - 2.0).powi(2) + along * along).sqrt();
+            assert!((section - 0.25).abs() < 1e-4, "vertex {p:?} at {section}");
+        }
     }
 
     #[test]

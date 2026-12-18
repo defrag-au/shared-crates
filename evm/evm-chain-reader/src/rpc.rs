@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::abi::AbiError;
 use crate::address::Address;
-use crate::block::BlockTag;
+use crate::block::{BlockHeader, BlockTag};
 use crate::hex::{HexError, Quantity};
 use crate::log::{HexData, Log, LogFilter};
 use evm_core::{Receipt, TransactionRequest, TxHash};
@@ -32,9 +32,14 @@ struct CallRequest<'a> {
 
 /// The one header field [`EvmRpcClient::block_timestamp`] reads.
 #[derive(Debug, Deserialize)]
-struct BlockHeader {
+struct TimestampOnly {
     timestamp: Quantity,
 }
+
+/// Headers per JSON-RPC batch in [`EvmRpcClient::block_headers`]. Alchemy allows 1,000
+/// requests in one HTTP batch; a fifth of that keeps one answer a few hundred KiB, and a
+/// refused batch costs one retry of 200 reads rather than of 1,000.
+pub const HEADERS_PER_BATCH: usize = 200;
 
 /// One JSON-RPC request.
 #[derive(Debug, Serialize)]
@@ -311,10 +316,47 @@ impl EvmRpcClient {
     /// and deserialising transactions and receipts it will not read is both
     /// slower and a wider compatibility surface.
     pub async fn block_timestamp(&self, block: u64) -> Result<u64, RpcError> {
-        let header: BlockHeader = self
+        let header: TimestampOnly = self
             .call("eth_getBlockByNumber", (Quantity::from(block), false))
             .await?;
         Ok(header.timestamp.get())
+    }
+
+    /// One block's header — by height or by tag (`latest`, `finalized`, `safe`).
+    ///
+    /// A tag the node does not support is its own [`RpcError::Rpc`], which is how a
+    /// caller learns that `finalized` means nothing on this chain and falls back to a
+    /// confirmation depth it states.
+    pub async fn block_header(&self, block: BlockTag) -> Result<BlockHeader, RpcError> {
+        self.call("eth_getBlockByNumber", (block, false)).await
+    }
+
+    /// The headers of `blocks`, in the order asked, as [`HEADERS_PER_BATCH`]-sized
+    /// JSON-RPC batches — one HTTP request per batch, so a page's worth of distinct
+    /// blocks costs a request or two rather than one each.
+    ///
+    /// A block the node has no header for (`null`) fails the whole read as
+    /// [`RpcError::Empty`]: a caller asking for the time of a block a log sits in has
+    /// no use for a partial answer.
+    pub async fn block_headers(&self, blocks: &[u64]) -> Result<Vec<BlockHeader>, RpcError> {
+        let mut headers = Vec::with_capacity(blocks.len());
+        for chunk in blocks.chunks(HEADERS_PER_BATCH) {
+            let mut batch = Batch::new();
+            let slots = chunk
+                .iter()
+                .map(|&block| {
+                    batch.add::<_, BlockHeader>(
+                        "eth_getBlockByNumber",
+                        (BlockTag::Number(block), false),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut answers = self.send(&batch).await?;
+            for slot in slots {
+                headers.push(answers.take(slot)?);
+            }
+        }
+        Ok(headers)
     }
 
     /// `eth_call` against one block.
@@ -514,9 +556,44 @@ mod tests {
             serde_json::to_string(&(Quantity::from(42_u64), false)).unwrap(),
             r#"["0x2a",false]"#
         );
-        let header: BlockHeader =
+        let header: TimestampOnly =
             serde_json::from_str(r#"{"timestamp":"0x64","transactions":[]}"#).unwrap();
         assert_eq!(header.timestamp.get(), 100);
+    }
+
+    #[test]
+    fn a_header_read_by_tag_names_the_tag() {
+        assert_eq!(
+            serde_json::to_string(&(BlockTag::Finalized, false)).unwrap(),
+            r#"["finalized",false]"#
+        );
+    }
+
+    #[test]
+    fn a_batch_of_headers_reads_each_in_the_order_asked() {
+        let mut batch = Batch::new();
+        let slots: Vec<Slot<BlockHeader>> = [7_u64, 9]
+            .iter()
+            .map(|&block| {
+                batch
+                    .add("eth_getBlockByNumber", (BlockTag::Number(block), false))
+                    .unwrap()
+            })
+            .collect();
+        let mut answers = parse_batch(
+            r#"[{"jsonrpc":"2.0","id":2,"result":{"number":"0x9","hash":"0x09","parentHash":"0x08","timestamp":"0x65"}},
+                {"jsonrpc":"2.0","id":1,"result":{"number":"0x7","hash":"0x07","parentHash":"0x06","timestamp":"0x64"}}]"#,
+            1,
+            batch.len(),
+        )
+        .unwrap();
+        let headers: Vec<BlockHeader> = slots
+            .into_iter()
+            .map(|slot| answers.take(slot).unwrap())
+            .collect();
+        assert_eq!(headers[0].height(), 7);
+        assert_eq!(headers[1].hash, "0x09");
+        assert_eq!(headers[1].time(), 0x65);
     }
 
     #[test]

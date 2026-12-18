@@ -6,11 +6,16 @@
 //! **Writing:** a call whose arguments are static words or `string`/`bytes`,
 //! laid out head then tail as the spec gives dynamic values ([`Function`]).
 //!
-//! No tuples and no arrays. A signature that names one is refused
-//! ([`AbiError::UnsupportedType`]), never guessed at. `string` was the
-//! deliberate step past one-word returns — `setBaseURI(string)` and reading a
-//! `tokenURI` back are what needed it. The next type is the next decision:
-//! here, or a full ABI crate.
+//! [`Function`] takes no tuples and no arrays but `address[]`. A signature that
+//! names one is refused ([`AbiError::UnsupportedType`]), never guessed at.
+//! `string` was the deliberate step past one-word returns — `setBaseURI(string)`
+//! and reading a `tokenURI` back are what needed it.
+//!
+//! **Structured calls:** [`AbiValue::Tuple`] and [`AbiValue::Array`] nest, and
+//! [`structured_call`] lays them out — what a Seaport fulfilment needs (an order
+//! is a tuple of tuples and arrays). It does not check the values against the
+//! signature, which would take a parser for nested types: whoever builds the
+//! values owns their shape, and proves it against a known call.
 
 use std::fmt;
 
@@ -187,9 +192,48 @@ pub enum AbiValue {
     /// `address[]`: dynamic, so it goes in the tail as a length and one word
     /// per address.
     AddressArray(Vec<Address>),
+    /// A struct: its members in order. Static when every member is, and then
+    /// laid out in place; otherwise it goes in the tail.
+    Tuple(Vec<AbiValue>),
+    /// `T[]` of any element type: a length, then the elements as a tuple of
+    /// them would be laid out. Every element must be the same type; nothing
+    /// here checks that.
+    Array(Vec<AbiValue>),
 }
 
 impl AbiValue {
+    /// Whether it goes in the tail, with an offset in the head.
+    fn is_dynamic(&self) -> bool {
+        match self {
+            Self::Address(_) | Self::Uint(_) | Self::Bool(_) | Self::Bytes32(_) => false,
+            Self::String(_) | Self::Bytes(_) | Self::AddressArray(_) | Self::Array(_) => true,
+            Self::Tuple(members) => members.iter().any(Self::is_dynamic),
+        }
+    }
+
+    /// How many bytes it takes in a head: an offset when dynamic, one word for
+    /// a plain value, and every member's for a static tuple.
+    fn head_len(&self) -> usize {
+        match self {
+            Self::Tuple(members) if !self.is_dynamic() => {
+                members.iter().map(Self::head_len).sum()
+            }
+            _ => WORD,
+        }
+    }
+
+    /// A static value, written in place.
+    fn write_static(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Tuple(members) => members.iter().for_each(|member| member.write_static(out)),
+            other => {
+                if let Some(word) = other.static_word() {
+                    out.extend_from_slice(&word);
+                }
+            }
+        }
+    }
+
     /// The canonical type name a signature uses for it. A [`Self::Uint`] is
     /// named `uint256` here, and also encodes for a narrower `uint<N>`
     /// parameter it fits.
@@ -202,6 +246,8 @@ impl AbiValue {
             Self::String(_) => "string",
             Self::Bytes(_) => "bytes",
             Self::AddressArray(_) => "address[]",
+            Self::Tuple(_) => "tuple",
+            Self::Array(_) => "array",
         }
     }
 
@@ -213,7 +259,11 @@ impl AbiValue {
             Self::Uint(value) => Some(*value.as_bytes()),
             Self::Bool(flag) => Some(*U256::from_u64(u64::from(*flag)).as_bytes()),
             Self::Bytes32(word) => Some(*word),
-            Self::String(_) | Self::Bytes(_) | Self::AddressArray(_) => None,
+            Self::String(_)
+            | Self::Bytes(_)
+            | Self::AddressArray(_)
+            | Self::Tuple(_)
+            | Self::Array(_) => None,
         }
     }
 
@@ -229,6 +279,12 @@ impl AbiValue {
                 for address in addresses {
                     out.extend_from_slice(&address.to_word());
                 }
+                return out;
+            }
+            Self::Tuple(members) => return encode(members),
+            Self::Array(elements) => {
+                let mut out = U256::from_u64(elements.len() as u64).as_bytes().to_vec();
+                out.extend(encode(elements));
                 return out;
             }
             _ => return Vec::new(),
@@ -336,13 +392,13 @@ impl Function {
 /// tail. What a contract returns for `string baseURI()` is `encode` of that
 /// one string — which is how a read-back is compared with what was sent.
 pub fn encode(args: &[AbiValue]) -> Vec<u8> {
-    let head_len = args.len() * WORD;
+    let head_len: usize = args.iter().map(AbiValue::head_len).sum();
     let mut head = Vec::with_capacity(head_len);
     let mut tail = Vec::new();
     for arg in args {
-        match arg.static_word() {
-            Some(word) => head.extend_from_slice(&word),
-            None => {
+        match arg.is_dynamic() {
+            false => arg.write_static(&mut head),
+            true => {
                 // The offset counts from the start of the values, not from
                 // a selector.
                 let offset = U256::from_u64((head_len + tail.len()) as u64);
@@ -353,6 +409,20 @@ pub fn encode(args: &[AbiValue]) -> Vec<u8> {
     }
     head.extend(tail);
     head
+}
+
+/// Calldata for a function whose arguments nest ([`AbiValue::Tuple`],
+/// [`AbiValue::Array`]): the selector of `signature`, then `args`.
+///
+/// Unlike [`Function::encode`], the arguments are not checked against the
+/// signature. The caller builds both and must prove them together, against
+/// calldata known to be right.
+pub fn structured_call(signature: &str, args: &[AbiValue]) -> HexData {
+    let encoded = encode(args);
+    let mut data = Vec::with_capacity(4 + encoded.len());
+    data.extend_from_slice(&selector::selector(signature));
+    data.extend(encoded);
+    HexData::from_bytes(&data)
 }
 
 /// Builds calldata from a four-byte selector (`0x…`) and one word (`0x…`, 64
@@ -463,6 +533,86 @@ mod tests {
         let mut word = [0u8; WORD];
         word.copy_from_slice(&bytes);
         word
+    }
+
+    fn words(encoded: &[u8]) -> Vec<String> {
+        encoded
+            .chunks(WORD)
+            .map(|word| hex::to_hex(word).trim_start_matches("0x").to_owned())
+            .collect()
+    }
+
+    fn uint_of(value: u64) -> AbiValue {
+        AbiValue::Uint(U256::from_u64(value))
+    }
+
+    /// The ABI specification's own worked examples.
+    #[test]
+    fn nested_arrays_are_laid_out_as_the_specification_shows() {
+        // sam(bytes,bool,uint256[]) with ("dave", true, [1,2,3]).
+        let sam = structured_call(
+            "sam(bytes,bool,uint256[])",
+            &[
+                AbiValue::Bytes(b"dave".to_vec()),
+                AbiValue::Bool(true),
+                AbiValue::Array(vec![uint_of(1), uint_of(2), uint_of(3)]),
+            ],
+        );
+        let bytes = sam.decode().unwrap();
+        assert_eq!(hex::to_hex(&bytes[..4]), "0xa5643bf2");
+        let tail: Vec<u64> = words(&bytes[4..])
+            .iter()
+            .map(|word| u64::from_str_radix(&word[48..], 16).unwrap())
+            .collect();
+        assert_eq!(tail[..4], [0x60, 1, 0xa0, 4]);
+        assert_eq!(tail[5..], [3, 1, 2, 3]);
+
+        // g(uint256[][],string[]) with ([[1,2],[3]], ["one","two","three"]).
+        let text = |s: &str| AbiValue::String(s.to_owned());
+        let g = encode(&[
+            AbiValue::Array(vec![
+                AbiValue::Array(vec![uint_of(1), uint_of(2)]),
+                AbiValue::Array(vec![uint_of(3)]),
+            ]),
+            AbiValue::Array(vec![text("one"), text("two"), text("three")]),
+        ]);
+        let low: Vec<u64> = words(&g)
+            .iter()
+            .map(|word| u64::from_str_radix(&word[48..], 16).unwrap())
+            .collect();
+        assert_eq!(
+            low[..14],
+            [
+                0x40, 0x140, 2, 0x40, 0xa0, 2, 1, 2, 1, 3, 3, 0x60, 0xa0, 0xe0
+            ]
+        );
+        assert_eq!(low[14], 3);
+        assert!(words(&g)[15].starts_with("6f6e65"), "one");
+    }
+
+    #[test]
+    fn a_static_tuple_is_laid_out_in_place_and_a_dynamic_one_in_the_tail() {
+        let pair = |a, b| AbiValue::Tuple(vec![uint_of(a), uint_of(b)]);
+        // (uint256,uint256) then uint256: three words, no offsets.
+        let flat = encode(&[pair(1, 2), uint_of(3)]);
+        assert_eq!(flat.len(), 3 * WORD);
+        // (uint256,uint256)[]: an offset, the length, then the pairs in place.
+        let listed = encode(&[AbiValue::Array(vec![pair(1, 2), pair(3, 4)])]);
+        let low: Vec<u64> = words(&listed)
+            .iter()
+            .map(|word| u64::from_str_radix(&word[48..], 16).unwrap())
+            .collect();
+        assert_eq!(low, [0x20, 2, 1, 2, 3, 4]);
+        // (uint256,bytes) is dynamic: an offset, then its own head and tail.
+        let mixed = encode(&[AbiValue::Tuple(vec![
+            uint_of(7),
+            AbiValue::Bytes(vec![0xab]),
+        ])]);
+        let low: Vec<u64> = words(&mixed)[..4]
+            .iter()
+            .map(|word| u64::from_str_radix(&word[48..], 16).unwrap())
+            .collect();
+        assert_eq!(low, [0x20, 7, 0x40, 1]);
     }
 
     #[test]

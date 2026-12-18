@@ -78,6 +78,19 @@ pub struct Bloom {
     pub intensity: f32,
     /// Blur radius, as a fraction of the frame's height.
     pub radius: f32,
+    pub spread: BloomSpread,
+}
+
+/// Which way a [`Bloom`] spreads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BloomSpread {
+    /// Across the frame only, twice as far. What every look drew before
+    /// [`BloomSpread::Round`]: macroquad puts a queued draw's uniforms back
+    /// when it flushes, which undid the turn set for the passes down.
+    #[default]
+    Across,
+    /// Evenly, across and down.
+    Round,
 }
 
 /// A planar mirror: the scene reflected in one plane, added onto the lit
@@ -421,6 +434,7 @@ impl Look {
                 knee: 0.25,
                 intensity: 1.1,
                 radius: 0.014,
+                spread: BloomSpread::Across,
             }),
             tone: Some(Tone {
                 exposure: 1.05,

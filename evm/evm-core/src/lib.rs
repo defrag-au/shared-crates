@@ -42,7 +42,7 @@ pub mod uint256;
 
 pub use abi::{AbiError, AbiValue, Function};
 pub use address::{Address, AddressError};
-pub use block::BlockTag;
+pub use block::{BlockHeader, BlockTag};
 pub use hex::{HexError, Quantity};
 pub use log::{HexData, Log, LogFilter, LogTopic};
 pub use prepared::{PreparedCall, Run};
