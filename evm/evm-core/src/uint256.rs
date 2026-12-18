@@ -181,6 +181,19 @@ impl U256 {
         self.0.iter().all(|byte| *byte == 0)
     }
 
+    /// The sum, or `None` past 2²⁵⁶ − 1 — adding up a price paid in several
+    /// parts (a seller's proceeds and each fee).
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        let mut sum = [0u8; WORD_LEN];
+        let mut carry = 0u16;
+        for index in (0..WORD_LEN).rev() {
+            let total = u16::from(self.0[index]) + u16::from(other.0[index]) + carry;
+            sum[index] = total as u8;
+            carry = total >> 8;
+        }
+        (carry == 0).then_some(Self(sum))
+    }
+
     /// The value as a `u64`, if it fits — which a chain id or a block number
     /// does and a token id need not.
     pub fn to_u64(&self) -> Option<u64> {
@@ -353,5 +366,19 @@ mod tests {
         let read_back: U256 = serde_json::from_str("\"1234\"").unwrap();
         assert_eq!(read_back, value);
         assert!(serde_json::from_str::<U256>("\"0x4d2\"").is_err());
+    }
+
+    #[test]
+    fn a_sum_carries_across_bytes_and_refuses_to_wrap() {
+        let wei = |raw: &str| U256::from_decimal(raw).unwrap();
+        // Three parts of one price: past a u64 once added.
+        let total = wei("18000000000000000000")
+            .checked_add(&wei("500000000000000000"))
+            .and_then(|sum| sum.checked_add(&wei("255")))
+            .unwrap();
+        assert_eq!(total.to_decimal(), "18500000000000000255");
+        let max = wei(MAX_DECIMAL);
+        assert_eq!(max.checked_add(&U256::ZERO), Some(max));
+        assert_eq!(max.checked_add(&wei("1")), None);
     }
 }

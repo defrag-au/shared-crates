@@ -14,6 +14,8 @@
 //!   selectors and topics.
 //! - **ERC-721** ([`erc721`]): the `Transfer` log, `ownerOf`/`balanceOf` reads,
 //!   and `safeTransferFrom`.
+//! - **Seaport** ([`seaport`]): the `OrderFulfilled` log every marketplace fill on
+//!   Seaport emits — what an order gave and what it got.
 //! - **The prepared call** ([`prepared`]): one transaction worked out ahead of
 //!   time for a named signer, and the I/O-free machine that carries it from
 //!   "is it still needed?" to "the contract now says so". An owner setting a
@@ -36,6 +38,7 @@ pub mod hex;
 pub mod log;
 pub mod prepared;
 pub mod request;
+pub mod seaport;
 pub mod selector;
 pub mod siwe;
 pub mod uint256;

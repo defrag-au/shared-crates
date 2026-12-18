@@ -517,7 +517,7 @@ pub fn string(data: &HexData) -> Result<String, AbiError> {
 }
 
 /// A word that is a byte count or offset, refused when it cannot be one.
-fn word_usize(word: &[u8; WORD]) -> Result<usize, AbiError> {
+pub fn word_usize(word: &[u8; WORD]) -> Result<usize, AbiError> {
     U256::from_word(*word)
         .to_u64()
         .and_then(|value| usize::try_from(value).ok())

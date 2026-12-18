@@ -88,7 +88,7 @@ pub fn edges(mesh: &Mesh, surface: &Surface, line: &Line, skip: &[Label]) -> Vec
         }
     }
 
-    let crease = (180.0 - line.crease_deg).to_radians().cos();
+    let crease = libm::cosf((180.0 - line.crease_deg).to_radians());
     order
         .into_iter()
         .filter_map(|key| {

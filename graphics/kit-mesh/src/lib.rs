@@ -6,6 +6,13 @@
 //! ([`torus`]), place a quad. A part render and a compound render stand on the
 //! same crate so the building designed in isolation and the one that ships are
 //! emitted by the same code.
+//!
+//! Trigonometry goes through `libm`, never `f32`'s own `sin`/`cos`/`atan2`:
+//! those call the platform's maths library, which rounds differently on
+//! macOS, Linux and wasm, so one model came out a hair different on each, and
+//! a generator that branches on what it built grew a different scene. `libm`
+//! is the same bits everywhere. `clippy.toml` beside this crate refuses the
+//! `f32` methods.
 
 use std::f32::consts::TAU;
 use std::fs;
@@ -32,7 +39,7 @@ impl Frame {
     }
 
     pub fn place(&self, local: [f32; 3]) -> [f32; 3] {
-        let (sin, cos) = self.yaw.sin_cos();
+        let (sin, cos) = libm::sincosf(self.yaw);
         [
             self.origin[0] + local[0] * cos - local[1] * sin,
             self.origin[1] + local[0] * sin + local[1] * cos,
@@ -58,7 +65,7 @@ impl Frame {
             Self {
                 origin: from,
                 z,
-                yaw: dy.atan2(dx),
+                yaw: libm::atan2f(dy, dx),
             },
             (dx * dx + dy * dy).sqrt(),
         )
@@ -152,7 +159,7 @@ pub fn lathe(mesh: &mut Mesh, profile: &[[f32; 2]], segments: usize, frame: Fram
             let first = mesh.positions.len() as u32;
             for i in 0..segments {
                 let t = step * i as f32;
-                mesh.vert(frame.place([radius * t.cos(), radius * t.sin(), z]));
+                mesh.vert(frame.place([radius * libm::cosf(t), radius * libm::sinf(t), z]));
             }
             first
         };
@@ -203,7 +210,7 @@ pub fn tube(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], radius: f32, segments: us
         let first = mesh.positions.len() as u32;
         for i in 0..segments {
             let t = step * i as f32;
-            let (s, c) = t.sin_cos();
+            let (s, c) = libm::sincosf(t);
             mesh.vert([
                 at[0] + radius * (c * u[0] + s * v[0]),
                 at[1] + radius * (c * u[1] + s * v[1]),
@@ -268,7 +275,7 @@ pub fn frustum(
     let ring = |mesh: &mut Mesh, at: [f32; 3], radius: f32| -> u32 {
         let first = mesh.positions.len() as u32;
         for i in 0..segments {
-            let (s, c) = (step * i as f32).sin_cos();
+            let (s, c) = libm::sincosf(step * i as f32);
             mesh.vert([
                 at[0] + radius * (c * u[0] + s * v[0]),
                 at[1] + radius * (c * u[1] + s * v[1]),
@@ -328,14 +335,14 @@ pub fn torus(
     let (u, v) = ring_axes(w);
     let first = mesh.positions.len() as u32;
     for i in 0..major_segments {
-        let (s, c) = (TAU * i as f32 / major_segments as f32).sin_cos();
+        let (s, c) = libm::sincosf(TAU * i as f32 / major_segments as f32);
         let out = [
             c * u[0] + s * v[0],
             c * u[1] + s * v[1],
             c * u[2] + s * v[2],
         ];
         for j in 0..minor_segments {
-            let (ms, mc) = (TAU * j as f32 / minor_segments as f32).sin_cos();
+            let (ms, mc) = libm::sincosf(TAU * j as f32 / minor_segments as f32);
             let reach = major + minor * mc;
             mesh.vert([
                 centre[0] + out[0] * reach + w[0] * minor * ms,
@@ -349,7 +356,13 @@ pub fn torus(
     };
     for i in 0..major_segments {
         for j in 0..minor_segments {
-            mesh.quad(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1), label);
+            mesh.quad(
+                at(i, j),
+                at(i + 1, j),
+                at(i + 1, j + 1),
+                at(i, j + 1),
+                label,
+            );
         }
     }
 }
@@ -402,7 +415,7 @@ pub fn sweep(mesh: &mut Mesh, path: &[[f32; 3]], radius: f32, segments: usize, l
         let first = mesh.positions.len() as u32;
         for j in 0..segments {
             let angle = step * j as f32;
-            let (s, c) = angle.sin_cos();
+            let (s, c) = libm::sincosf(angle);
             mesh.vert([
                 at[0] + radius * (c * normal[0] + s * binormal[0]),
                 at[1] + radius * (c * normal[1] + s * binormal[1]),
@@ -476,7 +489,7 @@ fn transport(normal: [f32; 3], from: [f32; 3], to: [f32; 3]) -> [f32; 3] {
     let turned = if sin < 1e-5 {
         normal
     } else {
-        rotate(normal, normalise(axis), sin.atan2(cos))
+        rotate(normal, normalise(axis), libm::atan2f(sin, cos))
     };
     normalise([
         turned[0] - to[0] * dot(turned, to),
@@ -486,7 +499,7 @@ fn transport(normal: [f32; 3], from: [f32; 3], to: [f32; 3]) -> [f32; 3] {
 }
 
 fn rotate(v: [f32; 3], axis: [f32; 3], angle: f32) -> [f32; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = libm::sincosf(angle);
     let kxv = cross(axis, v);
     let kdv = dot(axis, v);
     [

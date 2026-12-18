@@ -9,7 +9,9 @@
 //!   finds them, so ink can be drawn as geometry.
 //!
 //! Pure: no renderer, no I/O, no wasm-bindgen, so a generator, a desktop
-//! viewer and a web build share it.
+//! viewer and a web build share it. Trigonometry goes through `libm`, as in
+//! `kit-mesh`, so every target draws the same lines; `clippy.toml` beside
+//! this crate refuses `f32`'s own.
 
 pub mod edges;
 pub mod parts;

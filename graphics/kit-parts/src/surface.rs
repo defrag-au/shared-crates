@@ -63,7 +63,7 @@ pub fn corners(mesh: &Mesh, surface: &Surface, skip: &[Label]) -> Vec<([Corner; 
         }
     }
 
-    let limit = surface.smooth_deg.to_radians().cos();
+    let limit = libm::cosf(surface.smooth_deg.to_radians());
     mesh.triangles
         .iter()
         .zip(&mesh.labels)
@@ -102,7 +102,7 @@ mod tests {
     /// vertices along that edge, as kit-mesh leaves them.
     fn folded(fold: f32) -> Mesh {
         let mut mesh = Mesh::default();
-        let (s, c) = fold.to_radians().sin_cos();
+        let (s, c) = libm::sincosf(fold.to_radians());
         let a = mesh.vert([0.0, 0.0, 0.0]);
         let b = mesh.vert([0.0, 1.0, 0.0]);
         let p = mesh.vert([-1.0, 0.0, 0.0]);

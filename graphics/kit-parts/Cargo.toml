@@ -8,4 +8,7 @@ description = "A kit-mesh model as parts and placements for instancing, with the
 
 [dependencies]
 kit-mesh = { path = "../kit-mesh" }
+# Trigonometry that is the same bits on every target, as kit-mesh's: the crease
+# and smoothing thresholds decide which edges are inked.
+libm = "0.2"
 serde = { workspace = true, features = ["derive"] }

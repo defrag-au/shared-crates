@@ -1,0 +1,18 @@
+# This crate's geometry must be the same bits on every target: `f32`'s own
+# trigonometry calls the platform's maths library, which rounds differently on
+# macOS, Linux and wasm. Use `libm` instead. (A crate-level clippy.toml replaces
+# the workspace's; its one rule is for egui frontends, not this crate.)
+disallowed-methods = [
+    { path = "f32::sin", reason = "platform-dependent rounding: use libm::sinf" },
+    { path = "f32::cos", reason = "platform-dependent rounding: use libm::cosf" },
+    { path = "f32::tan", reason = "platform-dependent rounding: use libm::tanf" },
+    { path = "f32::sin_cos", reason = "platform-dependent rounding: use libm::sincosf" },
+    { path = "f32::asin", reason = "platform-dependent rounding: use libm::asinf" },
+    { path = "f32::acos", reason = "platform-dependent rounding: use libm::acosf" },
+    { path = "f32::atan", reason = "platform-dependent rounding: use libm::atanf" },
+    { path = "f32::atan2", reason = "platform-dependent rounding: use libm::atan2f" },
+    { path = "f32::hypot", reason = "platform-dependent rounding: use libm::hypotf" },
+    { path = "f32::exp", reason = "platform-dependent rounding: use libm::expf" },
+    { path = "f32::ln", reason = "platform-dependent rounding: use libm::logf" },
+    { path = "f32::powf", reason = "platform-dependent rounding: use libm::powf" },
+]
