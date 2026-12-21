@@ -1,0 +1,14 @@
+[package]
+name = "kit-simplify"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "A kit-mesh mesh with fewer triangles, a surface at a time, by baby_shark's edge-collapse decimation. For baking a lighter model ahead of time. Native only: baby_shark links wasm-bindgen on the web, so this never goes into a macroquad build."
+
+[dependencies]
+# Quadric-error edge collapse, and the mesh structure it works on. On wasm32
+# it depends on wasm-bindgen, which is why this crate is a bake step and
+# kit-mesh itself does not simplify.
+baby_shark = "0.3.12"
+kit-mesh = { path = "../kit-mesh" }

@@ -7,6 +7,9 @@
 //!   welding and smoothing by angle.
 //! - [`edges`]: the lines a part can show, found the way Blender's Freestyle
 //!   finds them, so ink can be drawn as geometry.
+//! - [`solid`]: whether a mesh is a closed solid once welded, and its boundary,
+//!   flipped and non-manifold edges, shells and volume when a generator wants
+//!   to assert it.
 //!
 //! Pure: no renderer, no I/O, no wasm-bindgen, so a generator, a desktop
 //! viewer and a web build share it. Trigonometry goes through `libm`, as in
@@ -15,12 +18,14 @@
 
 pub mod edges;
 pub mod parts;
+pub mod solid;
 pub mod surface;
 
 use serde::{Deserialize, Serialize};
 
 pub use edges::{edges, Edge, Show};
 pub use parts::{key, Affine, PartKey, Pieces, Placement};
+pub use solid::{solid, Solid};
 pub use surface::{corners, Corner};
 
 pub type V3 = [f32; 3];

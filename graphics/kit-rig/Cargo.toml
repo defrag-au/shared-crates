@@ -1,0 +1,18 @@
+[package]
+name = "kit-rig"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "A rigid rig for a kit-parts model, as data: named bones turning and sliding on joints with stops, struts that stay pinned, a mirror, legs that reach, a walk on planted feet, and what a pose may not do. Written as a small text language and checked as it is read. Pure: no renderer, no I/O, no wasm-bindgen."
+
+[dependencies]
+kit-parts = { path = "../kit-parts" }
+# Trigonometry that is the same bits on every target, as kit-mesh's: a pose is
+# the same on a desktop, in a browser and in a worker.
+libm = "0.2"
+# Whether two bones' surfaces cross in a pose: triangle meshes tested against
+# each other. No drawing and no wasm-bindgen; `enhanced-determinism` puts its
+# own arithmetic on libm too, so a pose is refused on every target or none.
+parry3d = { version = "0.31", default-features = false, features = ["required-features", "std", "alloc", "enhanced-determinism"] }
+thiserror = "2"

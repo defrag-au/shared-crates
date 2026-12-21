@@ -25,8 +25,10 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::types::Value;
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, StatementStatus, params_from_iter};
+
+/// A bind for [`Harness::steps`].
+pub use rusqlite::types::Value;
 
 /// A seeded, in-memory SQLite database.
 pub struct Harness {
@@ -89,6 +91,41 @@ impl Harness {
         let tables = self.table_names();
 
         Plan { lines, tables }
+    }
+
+    /// The virtual-machine steps `sql` takes to run to completion with `binds`.
+    ///
+    /// A plan cannot tell a bounded index range from one that walks every
+    /// entry a key has: `COUNT(*) WHERE k = ?` is a `SEARCH` either way, and
+    /// reads as many rows as `k` has. Steps grow with the rows a statement
+    /// touches, so a test that runs it against a small seed and a large one
+    /// and compares them catches a read that grows with the table — what a
+    /// per-row-read bill charges for.
+    #[must_use]
+    pub fn steps(&self, sql: &str, binds: &[Value]) -> u64 {
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .unwrap_or_else(|e| panic!("prepare `{sql}`: {e}"));
+        let mut rows = stmt
+            .query(params_from_iter(binds.iter()))
+            .unwrap_or_else(|e| panic!("run `{sql}`: {e}"));
+        while rows
+            .next()
+            .unwrap_or_else(|e| panic!("step `{sql}`: {e}"))
+            .is_some()
+        {}
+        drop(rows);
+        u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0)
+    }
+
+    /// The first column of the first row of `sql`, as an integer: for a test
+    /// that checks what a write (or a trigger) left behind.
+    #[must_use]
+    pub fn scalar(&self, sql: &str) -> i64 {
+        self.conn
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap_or_else(|e| panic!("read `{sql}`: {e}"))
     }
 
     /// The base tables in the schema. A `SCAN` of a name that is not one of
@@ -214,6 +251,28 @@ mod tests {
 
         plan.assert_no_unindexed_scan();
         plan.assert_uses("idx_t_k");
+    }
+
+    #[test]
+    fn steps_tell_a_bounded_read_from_one_that_counts_every_entry() {
+        let small = seeded();
+        let large = Harness::with_schema(SCHEMA);
+        large.seed(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 4000)
+             INSERT INTO t (k, v) SELECT 'k', x FROM n;",
+        );
+        small.seed(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 40)
+             INSERT INTO t (k, v) SELECT 'k', x FROM n;",
+        );
+        let key = [super::Value::Text("k".into())];
+
+        // Both plan as a search of `idx_t_k`; only one of them reads every entry.
+        let count = "SELECT COUNT(*) FROM t WHERE k = ?1";
+        assert!(large.steps(count, &key) > 10 * small.steps(count, &key));
+        let one = "SELECT id FROM t WHERE k = ?1 LIMIT 1";
+        assert_eq!(large.steps(one, &key), small.steps(one, &key));
+        assert_eq!(large.scalar("SELECT COUNT(*) FROM t WHERE k = 'k'"), 4000);
     }
 
     #[test]

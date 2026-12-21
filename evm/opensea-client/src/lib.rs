@@ -39,10 +39,12 @@
 //! NFT pages answer `401`. [`OpenseaClient::without_key`] exists for that public
 //! subset — it is not a way to avoid the key for the rest.
 
+mod accounts;
 mod drops;
 mod offers;
 mod types;
 
+pub use accounts::*;
 pub use drops::*;
 pub use offers::*;
 pub use types::*;

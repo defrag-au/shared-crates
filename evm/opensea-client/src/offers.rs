@@ -81,6 +81,24 @@ pub struct PostedOffer {
 }
 
 #[derive(Serialize)]
+struct PostItemOfferRequest<'a, P: Serialize> {
+    parameters: &'a P,
+    signature: &'a str,
+    protocol_address: &'a str,
+}
+
+/// `POST /orders/{chain}/seaport/offers` — the item offer as OpenSea took it. The reference
+/// puts `order_hash` at the top; the orders endpoints have also answered it under `order`, so
+/// either is read.
+#[derive(Deserialize)]
+struct PostedItemOffer {
+    #[serde(default)]
+    order_hash: Option<String>,
+    #[serde(default)]
+    order: Option<PostedOffer>,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CancelRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +186,36 @@ impl OpenseaClient {
         self.post_json("/offers", &body).await
     }
 
+    /// `POST /orders/{chain}/seaport/offers` — post an item offer: an offer on one token,
+    /// which the criteria endpoints do not take. `parameters` is the Seaport order (its first
+    /// consideration item the token itself, as an ERC-721 with the token's id), `signature`
+    /// its maker's. Live item offers on Robinhood Chain (December 2026) carry the same zone,
+    /// conduit and fee items as a trait offer, a zero zone hash, and order type 2.
+    pub async fn post_item_offer<P: Serialize>(
+        &self,
+        chain: &str,
+        parameters: &P,
+        signature: &str,
+        protocol_address: &str,
+    ) -> Result<PostedOffer, OpenseaError> {
+        let body = PostItemOfferRequest {
+            parameters,
+            signature,
+            protocol_address,
+        };
+        let path = format!("/orders/{chain}/seaport/offers");
+        let posted: PostedItemOffer = self.post_json(&path, &body).await?;
+        match posted
+            .order_hash
+            .or(posted.order.map(|order| order.order_hash))
+        {
+            Some(order_hash) => Ok(PostedOffer { order_hash }),
+            None => Err(OpenseaError::Decode(serde::de::Error::custom(
+                "the item offer was taken with no order hash",
+            ))),
+        }
+    }
+
     /// Cancel an order without gas: OpenSea's zone stops honouring it. `by` is what
     /// authorises it: the maker's signature, or a wallet JWT for the maker's account.
     pub async fn cancel_order(
@@ -245,6 +293,16 @@ mod tests {
             built.partial_parameters.zone,
             "0x000056f7000000ece9003ca63978907a00ffd100"
         );
+    }
+
+    #[test]
+    fn a_posted_item_offer_is_read_with_its_hash_at_the_top_or_under_order() {
+        let top: PostedItemOffer =
+            serde_json::from_str(r#"{"order_hash":"0xab","chain":"robinhood"}"#).unwrap();
+        assert_eq!(top.order_hash.as_deref(), Some("0xab"));
+        let nested: PostedItemOffer =
+            serde_json::from_str(r#"{"order":{"order_hash":"0xcd","side":"bid"}}"#).unwrap();
+        assert_eq!(nested.order.map(|o| o.order_hash).as_deref(), Some("0xcd"));
     }
 
     #[test]

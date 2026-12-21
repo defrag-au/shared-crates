@@ -1,0 +1,14 @@
+[package]
+name = "kit-reel"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "A film of a kit-rig model, written as a script: poses keyed in time, walks on planted feet, sprung followers and camera shots that glide and cut. Played back as every bone's move and the camera at any instant, for a quick look in a live renderer or a frame at a time in Blender. Checked as it is read: no pose past a stop, no foot under the ground, no jump. Pure: no renderer, no I/O, no wasm-bindgen."
+
+[dependencies]
+kit-parts = { path = "../kit-parts" }
+kit-rig = { path = "../kit-rig" }
+# Trigonometry that is the same bits on every target, as kit-rig's.
+libm = "0.2"
+thiserror = "2"

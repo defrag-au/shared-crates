@@ -111,6 +111,10 @@ pub fn rect(width: f32, depth: f32) -> Vec<[f32; 2]> {
 ///
 /// The varying top is what makes this a roof rather than a box: pass a closure
 /// that slopes, and a shed's single pitch is one call.
+///
+/// The plan may be any simple polygon, wound counter-clockwise: a convex one is
+/// capped as a fan from its first corner, and one with a notch (an L, a U) by
+/// clipping ears, so no cap triangle lies across the notch.
 pub fn prism(
     mesh: &mut Mesh,
     plan: &[[f32; 2]],
@@ -137,10 +141,66 @@ pub fn prism(
         let (hi, hj) = (high + i as u32, high + j as u32);
         mesh.quad(li, lj, hj, hi, label);
     }
-    for i in 1..(n - 1) {
-        mesh.tri(high, high + i as u32, high + i as u32 + 1, label);
-        mesh.tri(low, low + i as u32 + 1, low + i as u32, label);
+    for [a, b, c] in cap(plan).map(|corner| corner.map(|i| i as u32)) {
+        mesh.tri(high + a, high + b, high + c, label);
+        mesh.tri(low + a, low + c, low + b, label);
     }
+}
+
+/// How far the path `a`, `b`, `c` turns at `b`: positive to the left.
+fn turn(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
+    (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+}
+
+/// A plan's cap as triangles of its own corners, wound as the plan is.
+///
+/// ```text
+/// every corner turns one way ─▶ a fan from the first corner
+/// a corner turns back        ─▶ ears clipped in plan order, the last three a fan
+/// ```
+fn cap(plan: &[[f32; 2]]) -> impl Iterator<Item = [usize; 3]> {
+    let n = plan.len();
+    let turns: Vec<f32> = (0..n)
+        .map(|i| turn(plan[(i + n - 1) % n], plan[i], plan[(i + 1) % n]))
+        .collect();
+    let convex = turns.iter().all(|t| *t >= 0.0) || turns.iter().all(|t| *t <= 0.0);
+    let mut left: Vec<usize> = (0..n).collect();
+    let mut ears: Vec<[usize; 3]> = Vec::new();
+    if !convex {
+        // Which way the plan as a whole winds: the sign of twice its area.
+        let area: f32 = (0..n)
+            .map(|i| {
+                let (p, q) = (plan[i], plan[(i + 1) % n]);
+                p[0] * q[1] - q[0] * p[1]
+            })
+            .sum();
+        let way = if area < 0.0 { -1.0 } else { 1.0 };
+        while left.len() > 3 {
+            let m = left.len();
+            // An ear: a corner turning the plan's way with no other corner in it
+            // or on its rim (a notch's corner on the cut would be left outside).
+            let ear = (0..m).find(|&i| {
+                let [a, b, c] = [left[(i + m - 1) % m], left[i], left[(i + 1) % m]];
+                way * turn(plan[a], plan[b], plan[c]) > 0.0
+                    && !left.iter().any(|&p| {
+                        p != a
+                            && p != b
+                            && p != c
+                            && way * turn(plan[a], plan[b], plan[p]) >= 0.0
+                            && way * turn(plan[b], plan[c], plan[p]) >= 0.0
+                            && way * turn(plan[c], plan[a], plan[p]) >= 0.0
+                    })
+            });
+            // A plan that crosses itself has none: what is left is fanned.
+            let Some(i) = ear else { break };
+            ears.push([left[(i + m - 1) % m], left[i], left[(i + 1) % m]]);
+            left.remove(i);
+        }
+    }
+    let fan: Vec<[usize; 3]> = (1..left.len().saturating_sub(1))
+        .map(|i| [left[0], left[i], left[i + 1]])
+        .collect();
+    ears.into_iter().chain(fan)
 }
 
 /// Revolve a profile of `[radius, z]` around the frame's vertical.
@@ -197,14 +257,7 @@ pub fn tube(mesh: &mut Mesh, a: [f32; 3], b: [f32; 3], radius: f32, segments: us
     if length < 1e-6 || radius <= 0.0 || segments < 3 {
         return;
     }
-    let w = [axis[0] / length, axis[1] / length, axis[2] / length];
-    let helper = if w[2].abs() > 0.9 {
-        [1.0, 0.0, 0.0]
-    } else {
-        [0.0, 0.0, 1.0]
-    };
-    let u = normalise(cross(w, helper));
-    let v = cross(w, u);
+    let (u, v) = ring_axes([axis[0] / length, axis[1] / length, axis[2] / length]);
     let step = TAU / segments as f32;
     let ring = |mesh: &mut Mesh, at: [f32; 3]| -> u32 {
         let first = mesh.positions.len() as u32;
@@ -650,6 +703,131 @@ mod tests {
             let section = ((out - 2.0).powi(2) + along * along).sqrt();
             assert!((section - 0.25).abs() < 1e-4, "vertex {p:?} at {section}");
         }
+    }
+
+    /// The area of a cap's triangles, signed by their winding seen from above.
+    fn cap_area(plan: &[[f32; 2]]) -> Vec<f32> {
+        cap(plan)
+            .map(|[a, b, c]| 0.5 * turn(plan[a], plan[b], plan[c]))
+            .collect()
+    }
+
+    #[test]
+    fn a_convex_plan_is_capped_as_a_fan_from_its_first_corner() {
+        let fan: Vec<[usize; 3]> = cap(&rect(2.0, 1.0)).collect();
+        assert_eq!(fan, vec![[0, 1, 2], [0, 2, 3]]);
+        // Wound the other way, it is the same fan: its faces follow the plan.
+        let clockwise: Vec<[f32; 2]> = rect(2.0, 1.0).into_iter().rev().collect();
+        assert_eq!(cap(&clockwise).collect::<Vec<_>>(), fan);
+    }
+
+    #[test]
+    fn a_notched_plan_is_capped_inside_its_outline() {
+        // An L: a 2 by 2 square with its top-right 1 by 1 taken out.
+        let l = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0],
+        ];
+        let areas = cap_area(&l);
+        assert_eq!(areas.len(), 4);
+        // Every triangle wound as the plan, and together exactly the L: a fan
+        // from the first corner would lay one across the notch.
+        assert!(areas.iter().all(|a| *a > 0.0), "{areas:?}");
+        assert!((areas.iter().sum::<f32>() - 3.0).abs() < 1e-5, "{areas:?}");
+
+        let clockwise: Vec<[f32; 2]> = l.into_iter().rev().collect();
+        let areas = cap_area(&clockwise);
+        assert!(areas.iter().all(|a| *a < 0.0), "{areas:?}");
+        assert!((areas.iter().sum::<f32>() + 3.0).abs() < 1e-5, "{areas:?}");
+    }
+
+    #[test]
+    fn a_prism_stands_its_plan_between_its_floor_and_its_top() {
+        let mut mesh = Mesh::default();
+        let frame = Frame::new([10.0, 20.0], 1.0, 90.0);
+        // A single pitch: the top rises with local x.
+        prism(
+            &mut mesh,
+            &rect(2.0, 1.0),
+            frame,
+            0.5,
+            |p| 2.0 + p[0],
+            "roof",
+        );
+        // Four sides of two triangles, and two caps of two.
+        assert_eq!(mesh.triangle_count(), 4 * 2 + 2 * 2);
+        assert_eq!(mesh.labels.len(), mesh.triangle_count());
+        // Turned a quarter: local +x is world +y. The floor first, then the top.
+        let floor = mesh.positions[0];
+        let top = mesh.positions[4];
+        for (got, want) in floor.iter().zip([10.5, 21.0, 1.5]) {
+            assert!((got - want).abs() < 1e-4, "{floor:?}");
+        }
+        for (got, want) in top.iter().zip([10.5, 21.0, 4.0]) {
+            assert!((got - want).abs() < 1e-4, "{top:?}");
+        }
+        let mut none = Mesh::default();
+        prism(
+            &mut none,
+            &[[0.0, 0.0], [1.0, 0.0]],
+            frame,
+            0.0,
+            |_| 1.0,
+            "x",
+        );
+        assert_eq!(none.positions.len(), 0);
+    }
+
+    #[test]
+    fn a_lathe_rings_each_band_at_its_profiles_radius() {
+        let profile = [[0.0, 0.0], [1.0, 0.0], [0.5, 2.0], [0.0, 2.0]];
+        let frame = Frame::new([3.0, 4.0], 1.0, 0.0);
+        let mut mesh = Mesh::default();
+        lathe(&mut mesh, &profile, 8, frame, "tank");
+        // A fan to the axis at each end, and a band of quads between.
+        assert_eq!(mesh.triangle_count(), 8 + 8 * 2 + 8);
+        for p in &mesh.positions {
+            let out = ((p[0] - 3.0).powi(2) + (p[1] - 4.0).powi(2)).sqrt();
+            let want = match p[2] {
+                z if (z - 1.0).abs() < 1e-5 => [0.0, 1.0],
+                z if (z - 3.0).abs() < 1e-5 => [0.0, 0.5],
+                z => panic!("a ring at {z}"),
+            };
+            assert!(
+                want.iter().any(|r| (out - r).abs() < 1e-4),
+                "{p:?} is {out} from the axis"
+            );
+        }
+        let mut none = Mesh::default();
+        lathe(&mut none, &profile, 2, frame, "tank");
+        lathe(&mut none, &profile[..1], 8, frame, "tank");
+        assert_eq!(none.positions.len(), 0);
+    }
+
+    #[test]
+    fn a_tube_keeps_its_radius_about_its_axis_whichever_way_it_runs() {
+        for b in [[0.0, 0.0, 2.0], [2.0, 0.0, 0.0], [1.0, -2.0, 0.5]] {
+            let a = [0.5, 0.5, 0.5];
+            let mut mesh = Mesh::default();
+            tube(&mut mesh, a, b, 0.25, 10, "leg");
+            // Ten side quads and a ten-triangle cap at each end.
+            assert_eq!(mesh.triangle_count(), 10 * 2 + 2 * 10);
+            // A ring of ten at each end, then the two axis points.
+            for i in 0..10 {
+                assert!((distance(mesh.positions[i], a) - 0.25).abs() < 1e-4);
+                assert!((distance(mesh.positions[10 + i], b) - 0.25).abs() < 1e-4);
+            }
+            assert_eq!(mesh.positions[20], a);
+            assert_eq!(mesh.positions[21], b);
+        }
+        let mut none = Mesh::default();
+        tube(&mut none, [0.0; 3], [0.0; 3], 0.25, 10, "leg");
+        tube(&mut none, [0.0; 3], [0.0, 0.0, 1.0], 0.25, 2, "leg");
+        assert_eq!(none.positions.len(), 0);
     }
 
     #[test]
