@@ -1,0 +1,12 @@
+[package]
+name = "blender-job"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "The shared contract for headless Blender plate jobs: camera, surface, ink and per-pass render settings as typed Rust data, one embedded Python render kit, and a runner that checks every pass the job promised. No scene semantics: generators own their materials, lights and passes."
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
