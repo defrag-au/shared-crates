@@ -333,13 +333,26 @@ pub trait PassSpec {
 /// Write `job.json` (pretty, with a trailing newline) and the embedded
 /// [`KIT_FILE`] beside it in `dir`, creating the directory if needed.
 pub fn write_job<T: Serialize + ?Sized>(dir: &Path, job: &T) -> Result<PathBuf, Error> {
+    write_job_as(dir, "job.json", job)
+}
+
+/// Write a named job file such as `beauty.json` (pretty, with a trailing
+/// newline) and the embedded [`KIT_FILE`] beside it in `dir`, creating the
+/// directory if needed. For a generator that keeps several jobs in one
+/// directory; [`RenderRequest::with_job_file`](crate::RenderRequest::with_job_file)
+/// names it to the runner.
+pub fn write_job_as<T: Serialize + ?Sized>(
+    dir: &Path,
+    file: &str,
+    job: &T,
+) -> Result<PathBuf, Error> {
     fs::create_dir_all(dir).map_err(|source| Error::Write {
         path: dir.to_path_buf(),
         source,
     })?;
     let mut bytes = serde_json::to_vec_pretty(job)?;
     bytes.push(b'\n');
-    let path = dir.join("job.json");
+    let path = dir.join(file);
     write_file(&path, &bytes)?;
     write_file(&dir.join(KIT_FILE), KIT_SOURCE.as_bytes())?;
     Ok(path)
@@ -481,6 +494,24 @@ mod tests {
         let kit = fs::read_to_string(dir.join(KIT_FILE)).expect("read kit");
         assert_eq!(kit, KIT_SOURCE);
         assert!(kit.contains("RENDER_META"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_job_as_writes_the_named_file_and_the_kit() {
+        #[derive(Serialize)]
+        struct Fixture {
+            schema: &'static str,
+        }
+        let dir = scratch("write-named-job");
+        let path = write_job_as(&dir, "beauty.json", &Fixture { schema: "test/1" }).expect("write");
+        assert_eq!(path, dir.join("beauty.json"));
+        assert!(path.is_file());
+        assert!(!dir.join("job.json").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join(KIT_FILE)).expect("read kit"),
+            KIT_SOURCE
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

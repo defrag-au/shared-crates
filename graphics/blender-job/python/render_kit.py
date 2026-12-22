@@ -37,7 +37,7 @@ import bmesh
 import bpy
 from mathutils import Vector
 
-KIT_VERSION = 1
+KIT_VERSION = 2
 
 META_PREFIX = "RENDER_META "
 
@@ -116,19 +116,7 @@ class Stage:
         surface = self.job.surface
         weld = float(surface["weld"] if weld is None else weld)
         smooth_deg = float(surface["smooth_deg"] if smooth_deg is None else smooth_deg)
-        for ob in objects:
-            bm = bmesh.new()
-            bm.from_mesh(ob.data)
-            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=weld)
-            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-            limit = math.radians(smooth_deg)
-            for edge in bm.edges:
-                faces = edge.link_faces
-                edge.smooth = len(faces) == 2 and faces[0].normal.angle(faces[1].normal, 0.0) < limit
-            for face in bm.faces:
-                face.smooth = True
-            bm.to_mesh(ob.data)
-            bm.free()
+        weld_and_smooth(objects, weld, smooth_deg)
         self._objects = objects
         return objects
 
@@ -289,16 +277,31 @@ class Stage:
 
     def meta(self):
         """Print the RENDER_META line the Rust runner reads, and return it."""
-        report = {
-            "blender": bpy.app.version_string,
-            "engine": self._last_engine or self.scene.render.engine,
-            "passes": self._passes,
-            "total_ms": round((time.perf_counter() - self._started) * 1000.0, 3),
-        }
-        if self._device is not None:
-            report["device"] = self._device
-        print(META_PREFIX + json.dumps(report, separators=(",", ":")), flush=True)
-        return report
+        return emit_meta(
+            bpy.app.version_string,
+            self._last_engine or self.scene.render.engine,
+            self._passes,
+            round((time.perf_counter() - self._started) * 1000.0, 3),
+            self._device,
+        )
+
+
+def emit_meta(blender, engine, passes, total_ms, device=None):
+    """Print the RENDER_META line the Rust runner reads, and return it.
+
+    A script that does not use `Stage` calls this once after rendering; the
+    runner parses this line into its report and `render.json`.
+    """
+    report = {
+        "blender": blender,
+        "engine": engine,
+        "passes": passes,
+        "total_ms": total_ms,
+    }
+    if device is not None:
+        report["device"] = device
+    print(META_PREFIX + json.dumps(report, separators=(",", ":")), flush=True)
+    return report
 
 
 def linear(hex_colour):
@@ -318,6 +321,28 @@ def import_obj(path):
     if not objects:
         raise SystemExit(f"{path} imported nothing")
     return objects
+
+
+def weld_and_smooth(objects, weld, smooth_deg):
+    """Weld each object's seams, then smooth by angle.
+
+    kit-mesh leaves each band its own vertices: the renderer welds, then
+    smooths what is round and leaves what is square. For a script that places
+    its own camera and lights instead of using `Stage`.
+    """
+    limit = math.radians(smooth_deg)
+    for ob in objects:
+        bm = bmesh.new()
+        bm.from_mesh(ob.data)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=weld)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        for edge in bm.edges:
+            faces = edge.link_faces
+            edge.smooth = len(faces) == 2 and faces[0].normal.angle(faces[1].normal, 0.0) < limit
+        for face in bm.faces:
+            face.smooth = True
+        bm.to_mesh(ob.data)
+        bm.free()
 
 
 def aim_sun(sun, direction):

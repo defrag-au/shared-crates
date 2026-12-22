@@ -1,0 +1,10 @@
+[package]
+name = "render-view"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "Display transforms for linear render frames: AgX base and Punchy looks, sRGB encode/decode. Pure, target-independent maths with libm, no I/O."
+
+[dependencies]
+libm = "0.2"

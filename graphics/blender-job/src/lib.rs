@@ -18,8 +18,8 @@ mod job;
 mod runner;
 
 pub use job::{
-    write_job, Alpha, Border, Camera, Depth, Engine, Filter, Ink, InkStyle, PassSpec, RenderSpec,
-    Surface, View, KIT_FILE, KIT_SOURCE,
+    write_job, write_job_as, Alpha, Border, Camera, Depth, Engine, Filter, Ink, InkStyle, PassSpec,
+    RenderSpec, Surface, View, KIT_FILE, KIT_SOURCE,
 };
 pub use runner::{outputs, Blender, PassTime, RenderReport, RenderRequest, MACOS_APP};
 

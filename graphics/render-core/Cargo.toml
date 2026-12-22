@@ -1,0 +1,11 @@
+[package]
+name = "render-core"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "A small deterministic CPU transport kernel: welded triangle mesh with a flat SAH BVH, per-pixel sample sequences, a minimal surface model and a bounded path walk behind host callbacks. Pure — no I/O, clock, threads or wasm-bindgen, so it compiles for wasm32 and the host schedules the rows."
+
+[dependencies]
+# Geometry and transport are the same bits on every target: no platform maths.
+libm = "0.2"

@@ -23,6 +23,9 @@ pub struct RenderRequest {
     pub dir: PathBuf,
     /// The collection's Blender script.
     pub script: PathBuf,
+    /// The job file inside `dir`, relative: `job.json` unless
+    /// [`with_job_file`](Self::with_job_file) names another.
+    pub job_file: PathBuf,
     /// Files (relative to `dir`) that a successful run must have written.
     pub expected: Vec<PathBuf>,
     /// Extra arguments appended after `--job <dir>/job.json`.
@@ -38,6 +41,7 @@ impl RenderRequest {
         Self {
             dir: dir.into(),
             script: script.into(),
+            job_file: PathBuf::from("job.json"),
             expected,
             extra_args: Vec::new(),
         }
@@ -50,6 +54,13 @@ impl RenderRequest {
         passes: &[P],
     ) -> Self {
         Self::new(dir, script, outputs(passes))
+    }
+
+    /// Use a named job file inside `dir` instead of `job.json`, for a
+    /// generator that keeps several jobs in one directory.
+    pub fn with_job_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.job_file = file.into();
+        self
     }
 
     pub fn with_arg(mut self, arg: impl Into<String>) -> Self {
@@ -142,7 +153,7 @@ impl Blender {
     /// `RENDER_META` line is parsed into the report and written to
     /// `render.json`.
     pub fn render(&self, request: &RenderRequest) -> Result<RenderReport, Error> {
-        let job = request.dir.join("job.json");
+        let job = request.dir.join(&request.job_file);
         for relative in &request.expected {
             let path = request.dir.join(relative);
             match fs::remove_file(&path) {
@@ -320,6 +331,26 @@ echo 'RENDER_META {"blender":"5.2.3 LTS","engine":"BLENDER_EEVEE","passes":[{"ou
         assert_eq!(back, report);
         let log = fs::read_to_string(dir.join("render.log")).expect("render.log");
         assert!(log.contains("RENDER_META"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_job_file_is_passed_to_the_script() {
+        let body = r#"
+printf 'pixels' > "$dir/plate.png"
+printf '%s\n' "$@" > "$dir/args.txt"
+echo 'RENDER_META {"blender":"5.2.3 LTS","engine":"EEVEE","passes":[],"total_ms":1.0}'
+"#;
+        let (dir, blender, request) = rig("named-job", body);
+        fs::write(dir.join("beauty.json"), "{}\n").expect("named job");
+        let request = request.with_job_file("beauty.json");
+        blender.render(&request).expect("render");
+        let args = fs::read_to_string(dir.join("args.txt")).expect("args.txt");
+        let args: Vec<&str> = args.lines().collect();
+        let index = args.iter().position(|a| *a == "--job").expect("--job");
+        let named = args[index + 1];
+        assert!(named.ends_with("beauty.json"), "{named:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -61,7 +61,9 @@ blender_job::write_job(&dir, &job)?;   // job.json + render_kit.py
 
 `write_job` writes the embedded `render_kit.py` beside `job.json`, so the job
 directory is self-contained: it can be rendered again with the kit that
-emitted it.
+emitted it. A generator that keeps several jobs in one directory writes each
+with `write_job_as(&dir, "beauty.json", &job)` and names it to the runner
+with `RenderRequest::with_job_file("beauty.json")`.
 
 ## Rendering a job
 
