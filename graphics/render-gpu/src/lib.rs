@@ -313,18 +313,17 @@ impl Tracer {
         });
 
         let buffers = [
-            &scene.nodes,
-            &scene.triangles,
-            &scene.positions,
-            &job,
-            &rays,
-            &hits,
+            (0, &scene.nodes),
+            (1, &scene.triangles),
+            (2, &scene.positions),
+            (3, &job),
+            (4, &rays),
+            (5, &hits),
         ];
         let entries: Vec<wgpu::BindGroupEntry> = buffers
             .iter()
-            .zip(0u32..)
-            .map(|(buffer, binding)| wgpu::BindGroupEntry {
-                binding,
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding: *binding,
                 resource: buffer.as_entire_binding(),
             })
             .collect();
@@ -380,12 +379,15 @@ impl Tracer {
 struct GpuFilm {
     width: u32,
     height: u32,
-    first_row: u32,
+    first: u32,
+    last: u32,
     seed: u32,
     least: u32,
     most: u32,
     noise: f32,
-    pad: u32,
+    source: u32,
+    target: u32,
+    pad: [u32; 2],
 }
 
 /// `Pixel` in `film.wgsl`: forty-eight bytes, the count padded to sixteen.
@@ -420,7 +422,10 @@ pub struct Exposure {
 /// declaring its own bindings in `@group(1)`, numbered from zero with no
 /// gaps. It may call anything in `kernel.wgsl` and `transport.wgsl`.
 pub struct Film {
+    /// The first pass: every pixel, by rows.
     pipeline: wgpu::ComputePipeline,
+    /// Every later pass: the pixels the one before left waiting.
+    resume: wgpu::ComputePipeline,
 }
 
 impl Film {
@@ -437,19 +442,21 @@ impl Film {
                 label: Some("render-gpu film"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-        let pipeline = gpu
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("render-gpu film"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let entry = |entry_point| {
+            gpu.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("render-gpu film"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        };
+        let (pipeline, resume) = (entry("main"), entry("resume"));
         match pollster::block_on(scope.pop()) {
             Some(error) => Err(Error::Shader(error.to_string())),
-            None => Ok(Self { pipeline }),
+            None => Ok(Self { pipeline, resume }),
         }
     }
 
@@ -484,51 +491,96 @@ impl Film {
             mapped_at_creation: false,
         });
 
+        let pixel_count = u32::try_from(count).map_err(|_| Error::EmptyFilm)?;
+        // One counter, then two lists a frame long: a pass reads one and
+        // writes the other.
+        let lists = [1, 1 + pixel_count];
+        let waiting = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("waiting"),
+            size: (1 + 2 * count) * size_of::<u32>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let kernel = [
             &scene.nodes,
             &scene.triangles,
             &scene.positions,
             &film,
             &pixels,
+            &waiting,
         ];
-        let kernel_group = bind(gpu, &self.pipeline, 0, &kernel);
-        let host_group = bind(gpu, &self.pipeline, 1, host);
+        // One dispatch: the film's settings for it, then the pass itself.
+        let dispatch = |pipeline: &wgpu::ComputePipeline, settings: GpuFilm, groups: (u32, u32)| {
+            gpu.queue
+                .write_buffer(&film, 0, bytemuck::bytes_of(&settings));
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("render-gpu film"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("render-gpu film"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind(gpu, pipeline, 0, &kernel), &[]);
+                pass.set_bind_group(1, &bind(gpu, pipeline, 1, host), &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, 1);
+            }
+            gpu.queue.submit([encoder.finish()]);
+        };
+        let settings = GpuFilm {
+            width,
+            height,
+            first: 0,
+            last: 0,
+            seed,
+            least: sampling.least,
+            most: sampling.most,
+            noise: sampling.noise,
+            source: lists[0],
+            target: lists[0],
+            pad: [0; 2],
+        };
 
+        // The first pass: every pixel, a band of rows per dispatch.
         let band = (BAND_PIXELS / width).max(1).next_multiple_of(TILE);
+        for first in (0..height).step_by(band as usize) {
+            let rows = band.min(height - first);
+            dispatch(
+                &self.pipeline,
+                GpuFilm { first, ..settings },
+                (width.div_ceil(TILE), rows.div_ceil(TILE)),
+            );
+        }
+        // Every later pass: the pixels the last one left waiting.
         let passes = sampling.most.div_ceil(sampling.least);
-        for _ in 0..passes {
-            for first_row in (0..height).step_by(band as usize) {
-                let rows = band.min(height - first_row);
-                gpu.queue.write_buffer(
-                    &film,
-                    0,
-                    bytemuck::bytes_of(&GpuFilm {
-                        width,
-                        height,
-                        first_row,
-                        seed,
-                        least: sampling.least,
-                        most: sampling.most,
-                        noise: sampling.noise,
-                        pad: 0,
-                    }),
+        for pass in 1..passes {
+            let left = read_word(gpu, &waiting)?;
+            if left == 0 {
+                break;
+            }
+            gpu.queue
+                .write_buffer(&waiting, 0, bytemuck::bytes_of(&0u32));
+            let source = lists[(pass as usize + 1) % 2];
+            let target = lists[pass as usize % 2];
+            for first in (0..left).step_by(BAND_PIXELS as usize) {
+                let last = left.min(first + BAND_PIXELS);
+                dispatch(
+                    &self.resume,
+                    GpuFilm {
+                        first,
+                        last,
+                        source,
+                        target,
+                        ..settings
+                    },
+                    ((last - first).div_ceil(GROUP), 1),
                 );
-                let mut encoder =
-                    gpu.device
-                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("render-gpu film"),
-                        });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("render-gpu film"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &kernel_group, &[]);
-                    pass.set_bind_group(1, &host_group, &[]);
-                    pass.dispatch_workgroups(width.div_ceil(TILE), rows.div_ceil(TILE), 1);
-                }
-                gpu.queue.submit([encoder.finish()]);
             }
         }
 
@@ -573,6 +625,111 @@ impl Film {
             *coverage = pixel.sum[3] * inverse;
         }
         Ok(Exposure { frame, samples })
+    }
+}
+
+/// The first word of `buffer`, read back once everything queued has run.
+fn read_word(gpu: &Gpu, buffer: &wgpu::Buffer) -> Result<u32, Error> {
+    let size = size_of::<u32>() as u64;
+    let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("word read"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("render-gpu word read"),
+        });
+    encoder.copy_buffer_to_buffer(buffer, 0, &read, 0, size);
+    gpu.queue.submit([encoder.finish()]);
+    let slice = read.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| Error::Readback(e.to_string()))?;
+    let data = slice
+        .get_mapped_range()
+        .map_err(|e| Error::Readback(e.to_string()))?;
+    Ok(bytemuck::pod_read_unaligned(&data))
+}
+
+/// A host's own compute pass over the mesh: a bake, say, that writes one of
+/// the host's tables for the film to read.
+///
+/// `host` is WGSL with an entry point
+/// `@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>)`
+/// and its own bindings in `@group(1)`, numbered from zero with no gaps. It
+/// may call anything in `kernel.wgsl` and `transport.wgsl`, so it must give
+/// the three host functions `transport.wgsl` names, as a film's host does.
+/// `pass_index(id)` is which item an invocation is; the host checks it
+/// against its own count, since a dispatch is a whole number of workgroups.
+pub struct Pass {
+    pipeline: wgpu::ComputePipeline,
+}
+
+impl Pass {
+    pub fn new(gpu: &Gpu, host: &str) -> Result<Self, Error> {
+        let row = GROUPS_ACROSS * GROUP;
+        let source = format!(
+            "{KERNEL}\n{}\n\
+             const PASS_ROW: u32 = {row}u;\n\
+             fn pass_index(id: vec3<u32>) -> u32 {{ return id.x + id.y * PASS_ROW; }}\n\
+             {host}",
+            include_str!("transport.wgsl"),
+        );
+        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("render-gpu pass"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("render-gpu pass"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        match pollster::block_on(scope.pop()) {
+            Some(error) => Err(Error::Shader(error.to_string())),
+            None => Ok(Self { pipeline }),
+        }
+    }
+
+    /// Run the pass over `count` items. `host` holds the buffers the host's
+    /// shader binds in `@group(1)`, in binding order. The work is queued
+    /// behind whatever was submitted before it, and ahead of what follows.
+    pub fn run(&self, gpu: &Gpu, scene: &Scene, host: &[&wgpu::Buffer], count: u32) {
+        if count == 0 {
+            return;
+        }
+        let mesh = [&scene.nodes, &scene.triangles, &scene.positions];
+        let mesh_group = bind(gpu, &self.pipeline, 0, &mesh);
+        let host_group = bind(gpu, &self.pipeline, 1, host);
+        let groups_across = count.div_ceil(GROUP).min(GROUPS_ACROSS);
+        let groups_down = count.div_ceil(groups_across * GROUP);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("render-gpu pass"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("render-gpu pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &mesh_group, &[]);
+            pass.set_bind_group(1, &host_group, &[]);
+            pass.dispatch_workgroups(groups_across, groups_down, 1);
+        }
+        gpu.queue.submit([encoder.finish()]);
     }
 }
 

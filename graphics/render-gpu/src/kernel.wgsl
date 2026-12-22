@@ -1,8 +1,15 @@
 // render-core's mesh walk, over the same flat buffers the CPU kernel holds.
 //
-// The file that includes this one declares the three storage bindings it
-// reads: `nodes`, `triangles` and `positions`. Everything here follows
-// `render-core/src/mesh.rs` line for line, so a change there is a change here.
+// Everything here follows `render-core/src/mesh.rs` line for line, so a
+// change there is a change here.
+
+// The mesh, as `Scene::upload` lays it out: the first three bindings of
+// group 0 in every shader of this crate.
+@group(0) @binding(0) var<storage, read> nodes: array<Node>;
+@group(0) @binding(1) var<storage, read> triangles: array<Triangle>;
+/// Two rows to a vertex: where it is as the shutter opens, and how far it
+/// drifts while it is open (`Mesh::drift`).
+@group(0) @binding(2) var<storage, read> positions: array<vec4<f32>>;
 
 /// `render_core::Node`, byte for byte.
 struct Node {
@@ -30,8 +37,10 @@ struct Triangle {
 /// since every ray of a sample is cast at the sample's moment.
 var<private> ray_time: f32;
 
-/// `Mesh::place`: where a vertex is at `ray_time`. `positions` holds two
-/// rows to a vertex: where it is as the shutter opens, and `Mesh::drift`.
+/// `Mesh::place`: where a vertex is at `ray_time`.
+///
+/// (Laying each triangle's corners out together, so a triangle test reads
+/// one place and not three, was tried and measured: no faster on the walker.)
 fn place(vertex: u32) -> vec3<f32> {
     return positions[2u * vertex].xyz + positions[2u * vertex + 1u].xyz * ray_time;
 }
