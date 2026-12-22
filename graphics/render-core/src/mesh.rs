@@ -12,15 +12,41 @@ use crate::math::{add, cross, dot, length, scale, sub, unit, V3};
 
 /// A ray with a unit or unnormalised direction; distances are in scene units
 /// along `dir`.
+///
+/// `time` is when in the shutter's opening the ray is cast: 0 as it opens, 1
+/// as it closes. A mesh that moves across the shutter (see
+/// [`Mesh::refit_moving`]) is met where it is at that time; a still mesh
+/// ignores it. Every ray of one sample carries the same time.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ray {
     pub origin: V3,
     pub dir: V3,
+    pub time: f32,
 }
 
 impl Ray {
+    /// A ray cast as the shutter opens.
     pub fn new(origin: V3, dir: V3) -> Self {
-        Self { origin, dir }
+        Self {
+            origin,
+            dir,
+            time: 0.0,
+        }
+    }
+
+    /// This ray cast at `time` instead.
+    pub fn at_time(mut self, time: f32) -> Self {
+        self.time = time;
+        self
+    }
+
+    /// A ray that follows from this one, at the same time.
+    pub fn onward(&self, origin: V3, dir: V3) -> Self {
+        Self {
+            origin,
+            dir,
+            time: self.time,
+        }
     }
 
     #[inline]
@@ -103,6 +129,14 @@ pub enum MeshError {
         mesh: usize,
         given: usize,
     },
+    GroupCount {
+        vertices: usize,
+        groups: usize,
+    },
+    NormalCount {
+        triangles: usize,
+        given: usize,
+    },
 }
 
 impl std::fmt::Display for MeshError {
@@ -130,6 +164,14 @@ impl std::fmt::Display for MeshError {
                 f,
                 "the mesh has {mesh} vertices but {given} positions were given"
             ),
+            MeshError::GroupCount { vertices, groups } => write!(
+                f,
+                "{vertices} vertices were given but {groups} groups for them"
+            ),
+            MeshError::NormalCount { triangles, given } => write!(
+                f,
+                "the mesh has {triangles} triangles but normals for {given} were given"
+            ),
         }
     }
 }
@@ -150,6 +192,20 @@ pub struct Mesh {
     positions: Vec<V3>,
     triangles: Vec<Triangle>,
     nodes: Vec<Node>,
+    /// How far each vertex travels while the shutter is open: where it is as
+    /// the shutter closes, less `positions`. Empty for a still mesh.
+    drift: Vec<V3>,
+    /// How each triangle's corner normals change across the shutter, in the
+    /// order of `triangles`. Empty for a still mesh.
+    swing: Vec<[V3; 3]>,
+}
+
+/// A mesh's vertices and its triangles' corner normals at one instant, the
+/// normals in the order of [`Mesh::triangles`].
+#[derive(Clone, Copy, Debug)]
+pub struct Pose<'a> {
+    pub positions: &'a [V3],
+    pub normals: &'a [[V3; 3]],
 }
 
 impl Mesh {
@@ -161,6 +217,37 @@ impl Mesh {
         materials: &[u32],
         options: MeshOptions,
     ) -> Result<Self, MeshError> {
+        Self::prepare(positions, triangles, materials, None, options).map(|(mesh, _)| mesh)
+    }
+
+    /// As [`Mesh::build`], for a mesh made of parts that move apart: `groups`
+    /// names each given vertex's part, and only corners of one part are
+    /// welded, so two parts that touch stay two. Also returns where each
+    /// given vertex went, which a host needs to move a part's vertices
+    /// through [`Mesh::refit_posed`].
+    pub fn build_grouped(
+        positions: &[V3],
+        triangles: &[[u32; 3]],
+        materials: &[u32],
+        groups: &[u32],
+        options: MeshOptions,
+    ) -> Result<(Self, Vec<u32>), MeshError> {
+        if groups.len() != positions.len() {
+            return Err(MeshError::GroupCount {
+                vertices: positions.len(),
+                groups: groups.len(),
+            });
+        }
+        Self::prepare(positions, triangles, materials, Some(groups), options)
+    }
+
+    fn prepare(
+        positions: &[V3],
+        triangles: &[[u32; 3]],
+        materials: &[u32],
+        groups: Option<&[u32]>,
+        options: MeshOptions,
+    ) -> Result<(Self, Vec<u32>), MeshError> {
         if triangles.is_empty() {
             return Err(MeshError::NoTriangles);
         }
@@ -182,7 +269,7 @@ impl Mesh {
             }
         }
 
-        let (welded, remap) = weld_positions(positions, options.weld);
+        let (welded, remap) = weld_positions(positions, groups, options.weld);
 
         struct Face {
             vertices: [u32; 3],
@@ -251,11 +338,16 @@ impl Mesh {
         }
 
         let (triangles, nodes) = build_bvh(&welded, prepared);
-        Ok(Self {
-            positions: welded,
-            triangles,
-            nodes,
-        })
+        Ok((
+            Self {
+                positions: welded,
+                triangles,
+                nodes,
+                drift: Vec::new(),
+                swing: Vec::new(),
+            },
+            remap,
+        ))
     }
 
     pub fn positions(&self) -> &[V3] {
@@ -288,6 +380,23 @@ impl Mesh {
         self.triangles[triangle as usize].material
     }
 
+    /// As [`Mesh::refit`], for parts that turn as they move: `normals` are
+    /// every triangle's corner normals in its new pose, in the order of
+    /// [`Mesh::triangles`], which a refit never changes.
+    pub fn refit_posed(&mut self, positions: &[V3], normals: &[[V3; 3]]) -> Result<(), MeshError> {
+        if normals.len() != self.triangles.len() {
+            return Err(MeshError::NormalCount {
+                triangles: self.triangles.len(),
+                given: normals.len(),
+            });
+        }
+        self.refit(positions)?;
+        for (triangle, posed) in self.triangles.iter_mut().zip(normals) {
+            triangle.normals = *posed;
+        }
+        Ok(())
+    }
+
     /// Move every vertex (same count, same order) and refit the BVH bounds
     /// without reordering triangles. Corner normals stay as baked.
     pub fn refit(&mut self, positions: &[V3]) -> Result<(), MeshError> {
@@ -298,6 +407,83 @@ impl Mesh {
             });
         }
         self.positions.copy_from_slice(positions);
+        self.drift.clear();
+        self.swing.clear();
+        self.fit();
+        Ok(())
+    }
+
+    /// Pose a mesh that moves while the shutter is open: where it is as the
+    /// shutter opens and as it closes. A ray then meets each triangle where
+    /// it is at the ray's [`Ray::time`], every vertex going straight from the
+    /// one place to the other, and the BVH bounds hold the whole sweep. The
+    /// mesh reports the opening pose as its positions and normals. Any other
+    /// refit makes it still again.
+    pub fn refit_moving(&mut self, opening: Pose, closing: Pose) -> Result<(), MeshError> {
+        for pose in [opening, closing] {
+            if pose.positions.len() != self.positions.len() {
+                return Err(MeshError::PositionCount {
+                    mesh: self.positions.len(),
+                    given: pose.positions.len(),
+                });
+            }
+            if pose.normals.len() != self.triangles.len() {
+                return Err(MeshError::NormalCount {
+                    triangles: self.triangles.len(),
+                    given: pose.normals.len(),
+                });
+            }
+        }
+        self.positions.copy_from_slice(opening.positions);
+        self.drift = closing
+            .positions
+            .iter()
+            .zip(opening.positions)
+            .map(|(end, start)| sub(*end, *start))
+            .collect();
+        self.swing = closing
+            .normals
+            .iter()
+            .zip(opening.normals)
+            .map(|(end, start)| [0, 1, 2].map(|corner| sub(end[corner], start[corner])))
+            .collect();
+        for (triangle, posed) in self.triangles.iter_mut().zip(opening.normals) {
+            triangle.normals = *posed;
+        }
+        self.fit();
+        Ok(())
+    }
+
+    /// Whether the mesh moves while the shutter is open.
+    pub fn is_moving(&self) -> bool {
+        !self.drift.is_empty()
+    }
+
+    /// How far each vertex travels while the shutter is open, in the order
+    /// of [`Mesh::positions`]. Empty when the mesh is still.
+    pub fn drift(&self) -> &[V3] {
+        &self.drift
+    }
+
+    /// How each triangle's corner normals change while the shutter is open,
+    /// in the order of [`Mesh::triangles`]. Empty when the mesh is still.
+    pub fn swing(&self) -> &[[V3; 3]] {
+        &self.swing
+    }
+
+    /// Where vertex `vertex` is at `time` across the shutter.
+    #[inline]
+    fn place(&self, vertex: u32, time: f32) -> V3 {
+        let start = self.positions[vertex as usize];
+        match self.drift.get(vertex as usize) {
+            Some(drift) => add(start, scale(*drift, time)),
+            None => start,
+        }
+    }
+
+    /// Fit every node's bounds to where its triangles are, across the whole
+    /// shutter if the mesh moves.
+    fn fit(&mut self) {
         for index in (0..self.nodes.len()).rev() {
             let node = self.nodes[index];
             if node.count > 0 {
@@ -305,13 +491,16 @@ impl Mesh {
                 let mut hi = [f32::NEG_INFINITY; 3];
                 for t in node.first..node.first + node.count {
                     for &vertex in &self.triangles[t as usize].vertices {
-                        let p = self.positions[vertex as usize];
-                        for k in 0..3 {
-                            if p[k] < lo[k] {
-                                lo[k] = p[k];
-                            }
-                            if p[k] > hi[k] {
-                                hi[k] = p[k];
+                        // A vertex goes straight from one end to the other,
+                        // so its two ends bound it.
+                        for p in [self.place(vertex, 0.0), self.place(vertex, 1.0)] {
+                            for k in 0..3 {
+                                if p[k] < lo[k] {
+                                    lo[k] = p[k];
+                                }
+                                if p[k] > hi[k] {
+                                    hi[k] = p[k];
+                                }
                             }
                         }
                     }
@@ -333,7 +522,6 @@ impl Mesh {
                 ];
             }
         }
-        Ok(())
     }
 
     /// The nearest hit along `ray`, if any.
@@ -363,12 +551,10 @@ impl Mesh {
             if node.count > 0 {
                 let end = node.first + node.count;
                 for triangle in node.first..end {
-                    if let Some((t, u, v)) = intersect_triangle(
-                        &self.positions,
-                        &self.triangles[triangle as usize],
-                        ray,
-                        best,
-                    ) {
+                    let corners = self.triangles[triangle as usize]
+                        .vertices
+                        .map(|vertex| self.place(vertex, ray.time));
+                    if let Some((t, u, v)) = intersect_triangle(corners, ray, best) {
                         best = t;
                         result = Some(Hit { t, triangle, u, v });
                     }
@@ -408,9 +594,12 @@ impl Mesh {
     /// Resolve a hit into positions, normals and material.
     pub fn sample(&self, ray: Ray, hit: Hit) -> ShadePoint {
         let triangle = &self.triangles[hit.triangle as usize];
-        let a = self.positions[triangle.vertices[0] as usize];
-        let b = self.positions[triangle.vertices[1] as usize];
-        let c = self.positions[triangle.vertices[2] as usize];
+        let [a, b, c] = triangle.vertices.map(|vertex| self.place(vertex, ray.time));
+        let corner_normals = match self.swing.get(hit.triangle as usize) {
+            Some(swing) => [0, 1, 2]
+                .map(|corner| add(triangle.normals[corner], scale(swing[corner], ray.time))),
+            None => triangle.normals,
+        };
         let w = 1.0 - hit.u - hit.v;
         let position = add(add(scale(a, w), scale(b, hit.u)), scale(c, hit.v));
         let raw = cross(sub(b, a), sub(c, a));
@@ -422,11 +611,8 @@ impl Mesh {
             scale(raw_unit, -1.0)
         };
         let interpolated = add(
-            add(
-                scale(triangle.normals[0], w),
-                scale(triangle.normals[1], hit.u),
-            ),
-            scale(triangle.normals[2], hit.v),
+            add(scale(corner_normals[0], w), scale(corner_normals[1], hit.u)),
+            scale(corner_normals[2], hit.v),
         );
         let mut normal = unit(interpolated);
         if dot(normal, geometric) < 0.0 {
@@ -478,15 +664,7 @@ fn slab(node: &Node, origin: V3, inv: V3, limit: f32) -> Option<f32> {
 }
 
 #[inline]
-fn intersect_triangle(
-    positions: &[V3],
-    triangle: &Triangle,
-    ray: Ray,
-    t_max: f32,
-) -> Option<(f32, f32, f32)> {
-    let a = positions[triangle.vertices[0] as usize];
-    let b = positions[triangle.vertices[1] as usize];
-    let c = positions[triangle.vertices[2] as usize];
+fn intersect_triangle([a, b, c]: [V3; 3], ray: Ray, t_max: f32) -> Option<(f32, f32, f32)> {
     let e1 = sub(b, a);
     let e2 = sub(c, a);
     let pv = cross(ray.dir, e2);
@@ -513,7 +691,9 @@ fn intersect_triangle(
     }
 }
 
-fn weld_positions(positions: &[V3], weld: f32) -> (Vec<V3>, Vec<u32>) {
+/// Corners of one group closer than `weld` become one corner. With no
+/// `groups`, every vertex is in the same one.
+fn weld_positions(positions: &[V3], groups: Option<&[u32]>, weld: f32) -> (Vec<V3>, Vec<u32>) {
     if weld.is_nan() || weld <= 0.0 || positions.is_empty() {
         return (
             positions.to_vec(),
@@ -522,10 +702,11 @@ fn weld_positions(positions: &[V3], weld: f32) -> (Vec<V3>, Vec<u32>) {
     }
     let cell = weld;
     let tolerance = weld * weld;
-    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+    let mut grid: HashMap<(u32, i32, i32, i32), Vec<u32>> = HashMap::new();
     let mut welded: Vec<V3> = Vec::with_capacity(positions.len());
     let mut remap = Vec::with_capacity(positions.len());
-    for &p in positions {
+    for (index, &p) in positions.iter().enumerate() {
+        let group = groups.map_or(0, |groups| groups[index]);
         let cx = libm::floorf(p[0] / cell) as i32;
         let cy = libm::floorf(p[1] / cell) as i32;
         let cz = libm::floorf(p[2] / cell) as i32;
@@ -533,7 +714,7 @@ fn weld_positions(positions: &[V3], weld: f32) -> (Vec<V3>, Vec<u32>) {
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                    if let Some(bucket) = grid.get(&(group, cx + dx, cy + dy, cz + dz)) {
                         for &id in bucket {
                             let q = welded[id as usize];
                             let d = sub(p, q);
@@ -551,7 +732,7 @@ fn weld_positions(positions: &[V3], weld: f32) -> (Vec<V3>, Vec<u32>) {
             None => {
                 let id = welded.len() as u32;
                 welded.push(p);
-                grid.entry((cx, cy, cz)).or_default().push(id);
+                grid.entry((group, cx, cy, cz)).or_default().push(id);
                 id
             }
         };
@@ -937,7 +1118,13 @@ mod tests {
         let mut best: Option<Hit> = None;
         for (index, triangle) in mesh.triangles().iter().enumerate() {
             let limit = best.map_or(t_max, |hit| hit.t);
-            if let Some((t, u, v)) = intersect_triangle(mesh.positions(), triangle, ray, limit) {
+            if let Some((t, u, v)) = intersect_triangle(
+                triangle
+                    .vertices
+                    .map(|vertex| mesh.positions()[vertex as usize]),
+                ray,
+                limit,
+            ) {
                 best = Some(Hit {
                     t,
                     triangle: index as u32,
@@ -990,6 +1177,163 @@ mod tests {
         assert!(matches!(
             mesh.refit(&[[0.0; 3]; 2]),
             Err(MeshError::PositionCount { .. })
+        ));
+    }
+
+    /// Two quads on the same four corners, as two parts that touch.
+    fn two_quads_in_one_place() -> (Vec<V3>, Vec<[u32; 3]>, Vec<u32>, Vec<u32>) {
+        let (mut positions, mut triangles, mut materials) = quad(0.0);
+        let (more, faces, _) = quad(0.0);
+        let first = positions.len() as u32;
+        positions.extend(more);
+        triangles.extend(faces.iter().map(|t| t.map(|vertex| vertex + first)));
+        materials.extend([1, 1]);
+        let groups = (0..positions.len() as u32)
+            .map(|vertex| u32::from(vertex >= first))
+            .collect();
+        (positions, triangles, materials, groups)
+    }
+
+    #[test]
+    fn parts_that_touch_are_welded_within_themselves_only() {
+        let (positions, triangles, materials, groups) = two_quads_in_one_place();
+        let options = MeshOptions {
+            weld: 1e-3,
+            smooth_deg: 0.0,
+        };
+        // Ungrouped, the second quad's corners are the first's.
+        let one = Mesh::build(&positions, &triangles, &materials, options).unwrap();
+        assert_eq!(one.vertex_count(), 4);
+        // Grouped, each part keeps its own, and the map says where each went.
+        let (two, map) =
+            Mesh::build_grouped(&positions, &triangles, &materials, &groups, options).unwrap();
+        assert_eq!(two.vertex_count(), 8);
+        assert_eq!(map.len(), positions.len());
+        for (given, &went) in map.iter().enumerate() {
+            assert_eq!(two.positions()[went as usize], positions[given]);
+        }
+        let (lower, upper) = map.split_at(4);
+        assert!(lower.iter().all(|vertex| !upper.contains(vertex)));
+        assert!(matches!(
+            Mesh::build_grouped(&positions, &triangles, &materials, &groups[..3], options),
+            Err(MeshError::GroupCount { .. })
+        ));
+    }
+
+    #[test]
+    fn a_moving_mesh_is_met_where_it_is_at_the_rays_time() {
+        let (positions, triangles, materials) = quad(0.0);
+        let mut mesh =
+            Mesh::build(&positions, &triangles, &materials, MeshOptions::default()).unwrap();
+        // Across the shutter the quad rises two units and its normals tip
+        // from +Z onto +X.
+        let opening = mesh.positions().to_vec();
+        let closing: Vec<V3> = opening.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+        let up = vec![[[0.0, 0.0, 1.0]; 3]; mesh.triangle_count()];
+        let across = vec![[[1.0, 0.0, 0.0]; 3]; mesh.triangle_count()];
+        mesh.refit_moving(
+            Pose {
+                positions: &opening,
+                normals: &up,
+            },
+            Pose {
+                positions: &closing,
+                normals: &across,
+            },
+        )
+        .unwrap();
+        assert!(mesh.is_moving());
+        // The mesh reports its opening pose, and its bounds hold the sweep.
+        assert_eq!(mesh.positions(), opening.as_slice());
+        let (lo, hi) = mesh.bounds().unwrap();
+        assert_eq!((lo[2], hi[2]), (0.0, 2.0));
+        let down = Ray::new([0.5, 0.5, 5.0], unit([0.0, 0.0, -1.0]));
+        for (time, height) in [(0.0, 0.0), (0.25, 0.5), (1.0, 2.0)] {
+            let ray = down.at_time(time);
+            let hit = mesh.trace(ray).unwrap();
+            assert!((hit.t - (5.0 - height)).abs() < 1e-4, "{time}: {}", hit.t);
+            let point = mesh.sample(ray, hit);
+            assert!((point.position[2] - height).abs() < 1e-4);
+        }
+        // Halfway, the normal is halfway between the two.
+        let ray = down.at_time(0.5);
+        let point = mesh.sample(ray, mesh.trace(ray).unwrap());
+        assert!((point.normal[0].abs() - point.normal[2].abs()).abs() < 1e-5);
+        // A ray under the opening quad meets it only once it has not yet
+        // risen past the ray's origin.
+        let low = Ray::new([0.5, 0.5, 1.0], unit([0.0, 0.0, -1.0]));
+        assert!(mesh.trace(low.at_time(0.0)).is_some());
+        assert!(mesh.trace(low.at_time(1.0)).is_none());
+        // A ray that follows from another is cast at the same time.
+        assert_eq!(low.at_time(0.7).onward([0.0; 3], [1.0, 0.0, 0.0]).time, 0.7);
+        // Any other refit makes it still again.
+        mesh.refit(&opening).unwrap();
+        assert!(!mesh.is_moving());
+        assert!((mesh.trace(down.at_time(1.0)).unwrap().t - 5.0).abs() < 1e-4);
+        assert!(matches!(
+            mesh.refit_moving(
+                Pose {
+                    positions: &opening,
+                    normals: &up,
+                },
+                Pose {
+                    positions: &closing[..1],
+                    normals: &across,
+                },
+            ),
+            Err(MeshError::PositionCount { .. })
+        ));
+    }
+
+    #[test]
+    fn a_posed_refit_moves_one_part_and_turns_its_normals() {
+        let (positions, triangles, materials, groups) = two_quads_in_one_place();
+        let (mut mesh, map) = Mesh::build_grouped(
+            &positions,
+            &triangles,
+            &materials,
+            &groups,
+            MeshOptions::default(),
+        )
+        .unwrap();
+        // Lift the second part two units and tip its normals onto +X.
+        let mut posed = mesh.positions().to_vec();
+        for (given, &went) in map.iter().enumerate() {
+            if groups[given] == 1 {
+                posed[went as usize][2] += 2.0;
+            }
+        }
+        let normals: Vec<[V3; 3]> = mesh
+            .triangles()
+            .iter()
+            .map(|triangle| {
+                if triangle.material == 1 {
+                    [[1.0, 0.0, 0.0]; 3]
+                } else {
+                    triangle.normals
+                }
+            })
+            .collect();
+        mesh.refit_posed(&posed, &normals).unwrap();
+        let ray = Ray::new([0.5, 0.5, 5.0], unit([0.0, 0.0, -1.0]));
+        let hit = mesh.trace(ray).unwrap();
+        assert!((hit.t - 3.0).abs() < 1e-4);
+        assert_eq!(mesh.triangle_material(hit.triangle), 1);
+        let point = mesh.sample(ray, hit);
+        assert!(
+            (point.normal[0].abs() - 1.0).abs() < 1e-5,
+            "{:?}",
+            point.normal
+        );
+        // The part left behind is still where it was.
+        let under = Ray::new([0.5, 0.5, 1.0], unit([0.0, 0.0, -1.0]));
+        let below = mesh.trace(under).unwrap();
+        assert!((below.t - 1.0).abs() < 1e-4);
+        // `quad` gives its faces material 7.
+        assert_eq!(mesh.triangle_material(below.triangle), 7);
+        assert!(matches!(
+            mesh.refit_posed(&posed, &normals[..1]),
+            Err(MeshError::NormalCount { .. })
         ));
     }
 

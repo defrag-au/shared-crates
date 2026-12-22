@@ -7288,6 +7288,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "render-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "render-core",
+ "thiserror 1.0.69",
+ "wgpu",
+]
+
+[[package]]
 name = "render-protocol"
 version = "0.1.0"
 dependencies = [

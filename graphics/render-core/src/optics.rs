@@ -445,7 +445,7 @@ where
                     if dot(split.transmitted, g) > 0.0 {
                         split = dielectric(ray.dir, g, from.ior, to.ior);
                     }
-                    let bounce = Ray::new(
+                    let bounce = ray.onward(
                         add(point.position, scale(g, SURFACE_EPS)),
                         reflect(ray.dir, n),
                     );
@@ -467,7 +467,7 @@ where
                     }
                     weight = scale(weight, 1.0 - split.reflection);
                     medium = to;
-                    ray = Ray::new(
+                    ray = ray.onward(
                         sub(point.position, scale(g, SURFACE_EPS)),
                         split.transmitted,
                     );
@@ -482,7 +482,7 @@ where
                     if dot(ray.dir, n) >= 0.0 || dot(mirror, g) <= 0.0 {
                         n = g;
                     }
-                    let bounce = Ray::new(
+                    let bounce = ray.onward(
                         add(point.position, scale(g, SURFACE_EPS)),
                         unit(reflect(ray.dir, n)),
                     );
@@ -512,7 +512,7 @@ where
                     let blocked = if !matte && splits > 0 && events > 0 {
                         let scattered = unit(reflect(ray.dir, facet(n, width, self.scatter)));
                         let look = if dot(scattered, g) > 0.0 {
-                            Ray::new(bounce.origin, scattered)
+                            bounce.onward(bounce.origin, scattered)
                         } else {
                             bounce
                         };
@@ -723,6 +723,24 @@ mod tests {
         // Roughness never takes a surface below its normal-incidence figure.
         let metal = reflectance(Surface::metal([0.9, 0.6, 0.3], 1.0));
         assert!((metal[0] - 0.9).abs() < 1e-5 && (metal[2] - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_reflection_is_cast_at_the_time_of_the_ray_it_follows() {
+        let mesh = plane();
+        let seen = std::cell::Cell::new(-1.0f32);
+        transport(
+            &mesh,
+            downward().at_time(0.6),
+            &|_point| Surface::metal([1.0; 3], 0.0),
+            &|bounce, _blur| {
+                seen.set(bounce.time);
+                [0.0; 3]
+            },
+            &|_point, _normal| [0.0; 3],
+            Budget::default(),
+        );
+        assert_eq!(seen.get(), 0.6);
     }
 
     #[test]

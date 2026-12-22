@@ -1,0 +1,15 @@
+[package]
+name = "render-gpu"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "wgpu compute backend for render-core: the kernel's flat mesh buffers uploaded as they are, and its BVH walk in WGSL, held to the CPU kernel as the reference."
+
+[dependencies]
+render-core = { path = "../render-core" }
+# 30, to agree with scenegraph-wgpu (and so with egui-wgpu) in this workspace.
+wgpu = "30"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+thiserror = { workspace = true }

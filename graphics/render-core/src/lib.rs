@@ -36,7 +36,7 @@ pub use math::{
     add, cross, dot, fract, grazing, length, mix, mul, reflect, saturate, scale, smoothstep, sub,
     unit, PI, TAU, V3,
 };
-pub use mesh::{Hit, Mesh, MeshError, MeshOptions, Node, Ray, ShadePoint, Triangle};
+pub use mesh::{Hit, Mesh, MeshError, MeshOptions, Node, Pose, Ray, ShadePoint, Triangle};
 pub use optics::{
     transport, transport_from_hit, transport_scattered, Boundary, Budget, Medium, Opaque, Scatter,
     Surface, SURFACE_EPS,

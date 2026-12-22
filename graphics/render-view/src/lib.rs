@@ -3,9 +3,12 @@
 //! Pure and target-independent (all transcendental maths goes through `libm`,
 //! see `clippy.toml` beside this crate); no I/O.
 //!
-//! - [`agx`] with [`Look::Base`] is Blender's AgX with the look left at its
-//!   default; with [`Look::Punchy`] it is the look `scenegraph-mq/src/look.rs`
-//!   carries. Linear in, display sRGB out.
+//! - [`agx_blender`] is Blender's AgX view with no look, held by test to
+//!   colours read back from Blender. Use it to match a Blender render.
+//! - [`agx`] is the original AgX base curve, which is NOT what Blender shows:
+//!   it puts middle grey at 0.5 where Blender puts it at 0.461, and holds the
+//!   shadows about 0.7 stop higher. With [`Look::Punchy`] it is the look
+//!   `scenegraph-mq/src/look.rs` carries. Linear in, display sRGB out.
 //! - [`linear_to_srgb`] and [`srgb_to_linear`] are the plain sRGB transfer for
 //!   a Standard view and for reading hex colours.
 //! - [`to_u8`] rounds a display value to 8 bits.
@@ -13,7 +16,8 @@
 /// Which AgX look to develop on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
-    /// AgX base (Blender's default with look None).
+    /// The original AgX base curve. Not Blender's view with look None: that
+    /// is [`agx_blender`].
     Base,
     /// AgX with the Punchy look: deeper shadows, more saturation.
     Punchy,
@@ -22,9 +26,13 @@ pub enum Look {
 const MIN_EV: f32 = -12.473_93;
 const MAX_EV: f32 = 4.026_069;
 
-/// AgX: a wide-gamut inset, a log2 exposure range, a sigmoid, optionally
-/// Punchy's power and saturation, then the outset. Linear in, display sRGB
-/// out in `[0, 1]`.
+/// The original AgX base: a wide-gamut inset, a log2 exposure range, a
+/// sigmoid, optionally Punchy's power and saturation, then the outset. Linear
+/// in, display sRGB out in `[0, 1]`.
+///
+/// This is not the picture Blender shows. Its curve puts middle grey (0.18)
+/// at 0.5; Blender's AgX puts it at 0.461. To match a Blender render use
+/// [`agx_blender`].
 pub fn agx(rgb: [f32; 3], look: Look) -> [f32; 3] {
     let r = rgb[0].max(0.0);
     let g = rgb[1].max(0.0);
