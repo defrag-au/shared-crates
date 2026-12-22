@@ -65,6 +65,40 @@ pub struct Boundary {
     pub outside: Medium,
 }
 
+/// A thin clear pane: a sheet with no thickness that light crosses without
+/// bending. A share `gloss` of what meets it is mirrored, in a lobe
+/// `roughness` wide, and the rest goes straight on. Each path takes one or
+/// the other, so the pane costs a path nothing to cross.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pane {
+    pub gloss: f32,
+    pub roughness: f32,
+}
+
+impl Pane {
+    /// How far the pick moves from one pane crossed to the next, so a path
+    /// through several does not take the same side of each: the golden
+    /// ratio's fraction.
+    const STEP: f32 = 0.618_034;
+    /// What spreads the scatter's third point before it picks, so the pick
+    /// is not the one that says whether a rough surface looks.
+    const SPREAD: f32 = 97.0;
+
+    /// Whether the path of `scatter` is mirrored by the `crossing`th pane it
+    /// meets, counted from 0.
+    #[inline]
+    pub fn mirrors(&self, scatter: Scatter, crossing: u32) -> bool {
+        let at = scatter.0[2] * Self::SPREAD + crossing as f32 * Self::STEP;
+        at - libm::floorf(at) < self.gloss
+    }
+
+    /// The share of light that crosses.
+    #[inline]
+    pub fn clear(&self) -> f32 {
+        1.0 - self.gloss
+    }
+}
+
 /// The opaque surface model: diffuse albedo, normal-incidence specular
 /// reflectance, roughness (also the width of the environment reflection), an
 /// optional thin clear layer, an optional shading-normal override from the
@@ -125,9 +159,14 @@ impl Opaque {
 pub enum Surface {
     Opaque(Opaque),
     Boundary(Boundary),
+    Pane(Pane),
 }
 
 impl Surface {
+    pub fn pane(gloss: f32, roughness: f32) -> Self {
+        Self::Pane(Pane { gloss, roughness })
+    }
+
     pub fn paint(albedo: V3, roughness: f32) -> Self {
         Self::Opaque(Opaque::paint(albedo, roughness))
     }
@@ -421,6 +460,7 @@ where
         mut medium: Medium,
     ) -> V3 {
         let mut sum = [0.0f32; 3];
+        let mut crossings = 0u32;
         while events > 0 {
             events -= 1;
             let current = match hit.take() {
@@ -432,7 +472,24 @@ where
             };
             let point = self.mesh.sample(ray, current);
             weight = mul(weight, medium.transmit(current.t));
-            match (self.material)(&point) {
+            // A pane is a mirror to this path or it is not there.
+            let surface = match (self.material)(&point) {
+                Surface::Pane(pane) => {
+                    let mirrors = pane.mirrors(self.scatter, crossings);
+                    crossings += 1;
+                    if !mirrors {
+                        ray = ray.onward(
+                            sub(point.position, scale(point.geometric, SURFACE_EPS)),
+                            ray.dir,
+                        );
+                        continue;
+                    }
+                    Surface::metal([1.0; 3], pane.roughness)
+                }
+                solid => solid,
+            };
+            match surface {
+                Surface::Pane(_) => unreachable!("a pane is a mirror or is crossed"),
                 Surface::Boundary(boundary) => {
                     let (from, to) = if point.entering {
                         (boundary.outside, boundary.inside)
@@ -630,6 +687,39 @@ mod tests {
         });
         let out = shade_plane(surface, [1.0; 3], [0.0; 3]);
         assert!((out[0] - 0.04).abs() < 1e-5, "{out:?}");
+    }
+
+    #[test]
+    fn a_pane_mirrors_its_gloss_and_lets_the_rest_straight_through() {
+        let mesh = plane();
+        let ray = Ray::new([0.4, 0.4, 1.0], unit([0.3, 0.0, -1.0]));
+        // Bright above the pane and dark below it: a mirrored path sees 1, a
+        // crossing one 0 — and only if it has not been bent.
+        let sky = |ray: Ray, _blur: f32| {
+            if ray.dir[2] > 0.0 {
+                [1.0; 3]
+            } else {
+                assert!((ray.dir[0] / ray.dir[2] + 0.3).abs() < 1e-5, "{ray:?}");
+                [0.0; 3]
+            }
+        };
+        let paths = 1000;
+        let mut sum = 0.0;
+        for path in 0..paths {
+            let scatter = Scatter([0.0, 0.0, (path as f32 + 0.5) / paths as f32]);
+            sum += transport_scattered(
+                &mesh,
+                ray,
+                None,
+                &|_point| Surface::pane(0.25, 0.0),
+                &sky,
+                &|_point, _normal| [0.0; 3],
+                Budget::default(),
+                scatter,
+            )[0];
+        }
+        let mirrored = sum / paths as f32;
+        assert!((mirrored - 0.25).abs() < 0.01, "{mirrored}");
     }
 
     #[test]

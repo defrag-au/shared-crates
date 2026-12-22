@@ -38,8 +38,8 @@ pub use math::{
 };
 pub use mesh::{Hit, Mesh, MeshError, MeshOptions, Node, Pose, Ray, ShadePoint, Triangle};
 pub use optics::{
-    transport, transport_from_hit, transport_scattered, Boundary, Budget, Medium, Opaque, Scatter,
-    Surface, SURFACE_EPS,
+    transport, transport_from_hit, transport_scattered, Boundary, Budget, Medium, Opaque, Pane,
+    Scatter, Surface, SURFACE_EPS,
 };
 pub use render::{render_rows_into, render_rows_sampled_into, Frame, Sampling, Shade};
 pub use sample::{hash32, Samples, DIMENSIONS};

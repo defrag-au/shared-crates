@@ -102,6 +102,9 @@ members = [
     "pipeline/*",
     "compositor/*",
 ]
+# Under `evm/*` but not a crate: the project entity's Solidity contracts, a
+# Foundry project.
+exclude = ["evm/entity-contracts"]
 resolver = "2"
 
 [workspace.package]

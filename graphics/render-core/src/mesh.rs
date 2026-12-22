@@ -632,6 +632,34 @@ impl Mesh {
             barycentric: [w, hit.u, hit.v],
         }
     }
+
+    /// Where on the smooth surface `point` stands, at `time` in the shutter:
+    /// the place to cast a ray toward a light from.
+    ///
+    /// A triangle's shading normals describe a curved surface that bulges
+    /// out past the flat triangle. A light ray cast from the flat point
+    /// while shaded by the curved normal meets the neighbouring facets near
+    /// the terminator, and the shadow's edge follows the triangles. Each
+    /// corner's normal gives a tangent plane; the point is raised onto each
+    /// and the three are blended as the hit was (Hanika, "Hacking the Shadow
+    /// Terminator", 2021). A point is only ever raised, never sunk.
+    pub fn lit_from(&self, point: &ShadePoint, time: f32) -> V3 {
+        let triangle = &self.triangles[point.triangle as usize];
+        let side = if point.entering { 1.0 } else { -1.0 };
+        let mut raised = [0.0; 3];
+        for corner in 0..3 {
+            let at = self.place(triangle.vertices[corner], time);
+            let swing = self
+                .swing
+                .get(point.triangle as usize)
+                .map_or([0.0; 3], |swing| scale(swing[corner], time));
+            let normal = scale(unit(add(triangle.normals[corner], swing)), side);
+            let under = dot(sub(point.position, at), normal).min(0.0);
+            let onto = sub(point.position, scale(normal, under));
+            raised = add(raised, scale(onto, point.barycentric[corner]));
+        }
+        raised
+    }
 }
 
 /// Offset a ray's origin off the surface along the side the ray came from.
@@ -966,6 +994,58 @@ mod tests {
             vec![[0, 1, 2], [0, 2, 3]],
             vec![7, 7],
         )
+    }
+
+    /// A light ray starts from the curved surface the shading normals
+    /// describe: out past the flat face of a smoothed solid, no farther than
+    /// its corners, and nowhere else on a flat one.
+    #[test]
+    fn a_light_ray_starts_on_the_smooth_surface_not_the_flat_face() {
+        let positions = vec![
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let triangles = vec![
+            [0, 2, 4],
+            [2, 1, 4],
+            [1, 3, 4],
+            [3, 0, 4],
+            [2, 0, 5],
+            [1, 2, 5],
+            [3, 1, 5],
+            [0, 3, 5],
+        ];
+        let smooth = MeshOptions {
+            weld: 1e-5,
+            smooth_deg: 180.0,
+        };
+        let mesh = Mesh::build(&positions, &triangles, &[0; 8], smooth).unwrap();
+        let toward = unit([-1.0, -1.0, -1.0]);
+        let ray = Ray::new([2.0, 2.0, 2.0], toward);
+        let point = mesh.sample(ray, mesh.trace(ray).unwrap());
+        let flat = length(point.position);
+        let raised = length(mesh.lit_from(&point, 0.0));
+        assert!((flat - 1.0 / 3.0_f32.sqrt()).abs() < 1e-4, "{flat}");
+        assert!(
+            raised > flat + 0.1 && raised <= 1.0,
+            "{flat} raised to {raised}"
+        );
+
+        // From inside, the face curves away from the ray: nothing to raise.
+        let out = Ray::new([0.0; 3], scale(toward, -1.0));
+        let inside = mesh.sample(out, mesh.trace(out).unwrap());
+        assert!(!inside.entering);
+        assert!(length(sub(mesh.lit_from(&inside, 0.0), inside.position)) < 1e-6);
+
+        let (positions, triangles, materials) = quad(0.0);
+        let flat = Mesh::build(&positions, &triangles, &materials, smooth).unwrap();
+        let down = Ray::new([0.3, 0.6, 1.0], [0.0, 0.0, -1.0]);
+        let on = flat.sample(down, flat.trace(down).unwrap());
+        assert!(length(sub(flat.lit_from(&on, 0.0), on.position)) < 1e-6);
     }
 
     #[test]

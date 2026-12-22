@@ -1,0 +1,5 @@
+@openzeppelin/=dependencies/creator-token-standards-5.0.0/lib/openzeppelin-contracts/
+@limitbreak/creator-token-standards/=dependencies/creator-token-standards-5.0.0/src/
+@limitbreak/permit-c/=dependencies/creator-token-standards-5.0.0/lib/PermitC/src/
+@opensea/tstorish/=dependencies/creator-token-standards-5.0.0/lib/tstorish/src/
+forge-std/=dependencies/forge-std-1.18.0/src/

@@ -1,0 +1,37 @@
+# The project entity's contracts: a base that carries the entity's roles,
+# vouchers, period caps, pause and rotation, and the collections built on it
+# (the meat trays first). Design: unify-space `docs/project-entity.md`.
+#
+# Built with Foundry from the defrag-nix devshell (`evm-solidity`).
+
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["dependencies"]
+cache_path = "cache"
+# Limit Break's creator-token-standards v5.0.0 builds with these.
+solc_version = "0.8.24"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 777
+
+[fuzz]
+runs = 256
+
+[rpc_endpoints]
+# Robinhood Chain mainnet (4663), for fork tests only.
+robinhood = "https://rpc.mainnet.chain.robinhood.com"
+
+[soldeer]
+# creator-token-standards brings its own libraries as git submodules
+# (OpenZeppelin 4.9, PermitC, tstorish, forge-std); fetch them with it.
+recursive_deps = true
+remappings_generate = false
+remappings_regenerate = false
+
+[dependencies]
+creator-token-standards = { version = "5.0.0", git = "https://github.com/limitbreakinc/creator-token-standards.git", tag = "v5.0.0" }
+# Tests only. A current one: the copy creator-token-standards pins predates
+# view asserts and the newer cheatcodes.
+forge-std = "1.18.0"

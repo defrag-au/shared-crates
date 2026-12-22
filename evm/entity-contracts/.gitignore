@@ -1,0 +1,6 @@
+# Fetched by `forge soldeer install` from soldeer.lock.
+/dependencies/
+# Forge build output.
+/out/
+/cache/
+/broadcast/

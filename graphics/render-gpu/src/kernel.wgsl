@@ -299,6 +299,28 @@ fn sample_hit(dir: vec3<f32>, hit: Hit) -> ShadePoint {
     return point;
 }
 
+/// `Mesh::lit_from`, at the moment `ray_time` holds.
+fn lit_from(point: ShadePoint) -> vec3<f32> {
+    let triangle = triangles[point.triangle];
+    let side = select(-1.0, 1.0, point.entering);
+    let at = array<vec3<f32>, 3>(
+        place(triangle.vertices.x),
+        place(triangle.vertices.y),
+        place(triangle.vertices.z),
+    );
+    let normals = array<vec3<f32>, 3>(
+        unit(triangle.n0 + triangle.s0 * ray_time) * side,
+        unit(triangle.n1 + triangle.s1 * ray_time) * side,
+        unit(triangle.n2 + triangle.s2 * ray_time) * side,
+    );
+    var raised = vec3<f32>(0.0);
+    for (var corner = 0u; corner < 3u; corner += 1u) {
+        let under = min(dot(point.position - at[corner], normals[corner]), 0.0);
+        raised += (point.position - normals[corner] * under) * point.barycentric[corner];
+    }
+    return raised;
+}
+
 // ---- `render-core/src/sample.rs` ----
 
 const STRIDES: array<f32, 16> = array<f32, 16>(
