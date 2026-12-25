@@ -6,7 +6,7 @@
 //! pointer-shaped in it, so the same vectors can be uploaded to a GPU later
 //! without repacking the scene.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::math::{add, cross, dot, length, scale, sub, unit, V3};
 
@@ -90,6 +90,93 @@ pub struct ShadePoint {
 pub struct MeshOptions {
     pub weld: f32,
     pub smooth_deg: f32,
+}
+
+/// How long a prepared mesh's edges may be: none longer than `longest`, but
+/// on triangles of the materials `whole` marks, which are left as they are
+/// given unless they share an edge with one that is not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span<'a> {
+    pub longest: f32,
+    /// By material id; an id past its end is not whole.
+    pub whole: &'a [bool],
+}
+
+impl Span<'_> {
+    /// Halve every edge that is too long, and again, until none is. A new
+    /// vertex's normal on each triangle is the blend of that triangle's
+    /// normals at the edge's ends, so the surface shades as it did.
+    fn halve(self, positions: &mut Vec<V3>, triangles: &mut Vec<Triangle>) {
+        let edge = |a: u32, b: u32| (a.min(b), a.max(b));
+        loop {
+            let mut long = BTreeSet::new();
+            for triangle in triangles.iter() {
+                if self
+                    .whole
+                    .get(triangle.material as usize)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                for corner in 0..3 {
+                    let (a, b) = (
+                        triangle.vertices[corner],
+                        triangle.vertices[(corner + 1) % 3],
+                    );
+                    let reach = length(sub(positions[a as usize], positions[b as usize]));
+                    if reach > self.longest {
+                        long.insert(edge(a, b));
+                    }
+                }
+            }
+            if long.is_empty() {
+                return;
+            }
+            let mut middles: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+            let mut halved = Vec::with_capacity(triangles.len() * 2);
+            for triangle in triangles.iter() {
+                // A corner: its vertex and its normal on this triangle.
+                let corner = |at: usize| (triangle.vertices[at], triangle.normals[at]);
+                let mut middle = [None; 3];
+                for (at, slot) in middle.iter_mut().enumerate() {
+                    let ((a, a_normal), (b, b_normal)) = (corner(at), corner((at + 1) % 3));
+                    if !long.contains(&edge(a, b)) {
+                        continue;
+                    }
+                    let vertex = *middles.entry(edge(a, b)).or_insert_with(|| {
+                        positions.push(scale(
+                            add(positions[a as usize], positions[b as usize]),
+                            0.5,
+                        ));
+                        positions.len() as u32 - 1
+                    });
+                    let blend = unit(add(a_normal, b_normal));
+                    let normal = if length(blend) > 0.5 { blend } else { a_normal };
+                    *slot = Some((vertex, normal));
+                }
+                let (a, b, c) = (corner(0), corner(1), corner(2));
+                let pieces: &[[(u32, V3); 3]] = match middle {
+                    [None, None, None] => &[[a, b, c]],
+                    [Some(ab), None, None] => &[[a, ab, c], [ab, b, c]],
+                    [None, Some(bc), None] => &[[a, b, bc], [a, bc, c]],
+                    [None, None, Some(ca)] => &[[a, b, ca], [ca, b, c]],
+                    [Some(ab), Some(bc), None] => &[[ab, b, bc], [a, ab, bc], [a, bc, c]],
+                    [None, Some(bc), Some(ca)] => &[[ca, bc, c], [a, b, bc], [a, bc, ca]],
+                    [Some(ab), None, Some(ca)] => &[[a, ab, ca], [ab, b, c], [ab, c, ca]],
+                    [Some(ab), Some(bc), Some(ca)] => {
+                        &[[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+                    }
+                };
+                halved.extend(pieces.iter().map(|piece| Triangle {
+                    vertices: piece.map(|(vertex, _)| vertex),
+                    normals: piece.map(|(_, normal)| normal),
+                    material: triangle.material,
+                }));
+            }
+            *triangles = halved;
+        }
+    }
 }
 
 /// A flat BVH node, 32 bytes: two corners, a child or triangle offset, and a
@@ -241,12 +328,47 @@ impl Mesh {
         Self::prepare(positions, triangles, materials, Some(groups), options)
     }
 
+    /// As [`Mesh::build`] or, with `groups`, [`Mesh::build_grouped`], and
+    /// then every edge longer than `span` asks is halved until none is: the
+    /// same surface and the same shading in more triangles, for a host that
+    /// keeps something at each vertex and blends it between them. The
+    /// vertices this adds come after the welded ones.
+    pub fn build_spanned(
+        positions: &[V3],
+        triangles: &[[u32; 3]],
+        materials: &[u32],
+        groups: Option<&[u32]>,
+        options: MeshOptions,
+        span: Span,
+    ) -> Result<(Self, Vec<u32>), MeshError> {
+        if let Some(groups) = groups {
+            if groups.len() != positions.len() {
+                return Err(MeshError::GroupCount {
+                    vertices: positions.len(),
+                    groups: groups.len(),
+                });
+            }
+        }
+        Self::prepare_spanned(positions, triangles, materials, groups, options, Some(span))
+    }
+
     fn prepare(
         positions: &[V3],
         triangles: &[[u32; 3]],
         materials: &[u32],
         groups: Option<&[u32]>,
         options: MeshOptions,
+    ) -> Result<(Self, Vec<u32>), MeshError> {
+        Self::prepare_spanned(positions, triangles, materials, groups, options, None)
+    }
+
+    fn prepare_spanned(
+        positions: &[V3],
+        triangles: &[[u32; 3]],
+        materials: &[u32],
+        groups: Option<&[u32]>,
+        options: MeshOptions,
+        span: Option<Span>,
     ) -> Result<(Self, Vec<u32>), MeshError> {
         if triangles.is_empty() {
             return Err(MeshError::NoTriangles);
@@ -337,6 +459,10 @@ impl Mesh {
             });
         }
 
+        let mut welded = welded;
+        if let Some(span) = span {
+            span.halve(&mut welded, &mut prepared);
+        }
         let (triangles, nodes) = build_bvh(&welded, prepared);
         Ok((
             Self {
@@ -994,6 +1120,88 @@ mod tests {
             vec![[0, 1, 2], [0, 2, 3]],
             vec![7, 7],
         )
+    }
+
+    /// A spanned mesh has no long edge left, covers what it covered, and
+    /// shades as it did; a material marked whole is left as it was given.
+    #[test]
+    fn spanning_halves_long_edges_and_keeps_the_surface_and_its_shading() {
+        let positions = vec![
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let triangles = vec![
+            [0, 2, 4],
+            [2, 1, 4],
+            [1, 3, 4],
+            [3, 0, 4],
+            [2, 0, 5],
+            [1, 2, 5],
+            [3, 1, 5],
+            [0, 3, 5],
+        ];
+        let smooth = MeshOptions {
+            weld: 1e-5,
+            smooth_deg: 180.0,
+        };
+        let area = |mesh: &Mesh| -> f32 {
+            mesh.triangles()
+                .iter()
+                .map(|triangle| {
+                    let [a, b, c] = triangle
+                        .vertices
+                        .map(|vertex| mesh.positions()[vertex as usize]);
+                    length(cross(sub(b, a), sub(c, a))) / 2.0
+                })
+                .sum()
+        };
+        let plain = Mesh::build(&positions, &triangles, &[0; 8], smooth).unwrap();
+        let span = Span {
+            longest: 0.4,
+            whole: &[],
+        };
+        let (spanned, went) =
+            Mesh::build_spanned(&positions, &triangles, &[0; 8], None, smooth, span).unwrap();
+
+        assert_eq!(went.len(), positions.len());
+        assert_eq!(&spanned.positions()[..6], plain.positions());
+        assert!(spanned.triangle_count() > plain.triangle_count());
+        for triangle in spanned.triangles() {
+            for corner in 0..3 {
+                let a = spanned.positions()[triangle.vertices[corner] as usize];
+                let b = spanned.positions()[triangle.vertices[(corner + 1) % 3] as usize];
+                let reach = length(sub(a, b));
+                assert!(reach <= 0.4, "an edge is {reach} long");
+            }
+        }
+        assert!((area(&spanned) - area(&plain)).abs() < 1e-4);
+
+        for index in 0..64u32 {
+            let from = unit([
+                hash32(index) as f32 / u32::MAX as f32 - 0.5,
+                hash32(index ^ 0x9e37_79b9) as f32 / u32::MAX as f32 - 0.5,
+                hash32(index ^ 0x85eb_ca6b) as f32 / u32::MAX as f32 - 0.5,
+            ]);
+            let ray = Ray::new(scale(from, 3.0), scale(from, -1.0));
+            let was = plain.sample(ray, plain.trace(ray).unwrap());
+            let is = spanned.sample(ray, spanned.trace(ray).unwrap());
+            assert!(length(sub(was.position, is.position)) < 1e-4);
+            let together = dot(unit(was.normal), unit(is.normal));
+            assert!(together > 0.995, "the normals are {together} together");
+        }
+
+        let (flat, corners, materials) = quad(0.0);
+        let kept = Span {
+            longest: 0.4,
+            whole: &[false; 7].iter().copied().chain([true]).collect::<Vec<_>>(),
+        };
+        let (whole, _) =
+            Mesh::build_spanned(&flat, &corners, &materials, None, smooth, kept).unwrap();
+        assert_eq!(whole.triangle_count(), 2);
     }
 
     /// A light ray starts from the curved surface the shading normals

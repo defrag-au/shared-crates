@@ -10,7 +10,7 @@
 //! bit. A ray that grazes an edge can land on either neighbour.
 
 use bytemuck::{Pod, Zeroable};
-use render_core::{Frame, Hit, Mesh, Ray, Sampling};
+use render_core::{Frame, Gloss, Hit, Mesh, Ray, Sampling};
 use wgpu::util::DeviceExt;
 
 /// The buffers a host hands [`Film::render`] are wgpu's.
@@ -431,7 +431,8 @@ pub struct Film {
 impl Film {
     pub fn new(gpu: &Gpu, host: &str) -> Result<Self, Error> {
         let source = format!(
-            "{KERNEL}\n{}\n{}\n{host}",
+            "{KERNEL}\n{}\n{}\n{}\n{host}",
+            Gloss::wgsl(),
             include_str!("transport.wgsl"),
             include_str!("film.wgsl")
         );
@@ -673,10 +674,11 @@ impl Pass {
     pub fn new(gpu: &Gpu, host: &str) -> Result<Self, Error> {
         let row = GROUPS_ACROSS * GROUP;
         let source = format!(
-            "{KERNEL}\n{}\n\
+            "{KERNEL}\n{}\n{}\n\
              const PASS_ROW: u32 = {row}u;\n\
              fn pass_index(id: vec3<u32>) -> u32 {{ return id.x + id.y * PASS_ROW; }}\n\
              {host}",
+            Gloss::wgsl(),
             include_str!("transport.wgsl"),
         );
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -916,14 +918,15 @@ mod tests {
             return sky(dir);
         }
 
-        fn host_direct(point: ShadePoint, normal: vec3<f32>) -> vec3<f32> {
-            var irradiance = vec3<f32>(0.5);
+        fn host_direct(point: ShadePoint, normal: vec3<f32>) -> Arriving {
+            var arriving = Arriving(vec3<f32>(0.5), vec3<f32>(0.0), light.sun.xyz);
             let cosine = max(dot(normal, light.sun.xyz), 0.0);
             let origin = point.position + normal * SURFACE_EPS;
             if cosine > 0.0 && !meets(origin, light.sun.xyz, FAR) {
-                irradiance += vec3<f32>(light.sun.w * cosine);
+                arriving.beam = vec3<f32>(light.sun.w * cosine);
+                arriving.irradiance += arriving.beam;
             }
-            return irradiance;
+            return arriving;
         }
 
         fn host_shade(x: u32, y: u32) -> vec4<f32> {
@@ -987,7 +990,12 @@ mod tests {
                     (normal[0] * sun[0] + normal[1] * sun[1] + normal[2] * sun[2]).max(0.0);
                 let origin = [0, 1, 2].map(|k| point.position[k] + normal[k] * SURFACE_EPS);
                 let lit = cosine > 0.0 && mesh.trace(Ray::new(origin, sun)).is_none();
-                [0.5 + if lit { SUN[3] * cosine } else { 0.0 }; 3]
+                let beam = [if lit { SUN[3] * cosine } else { 0.0 }; 3];
+                render_core::Arriving {
+                    irradiance: beam.map(|channel| 0.5 + channel),
+                    beam,
+                    toward: sun,
+                }
             },
             render_core::Budget::default(),
             render_core::Scatter([samples.at(9), samples.at(10), samples.at(11)]),

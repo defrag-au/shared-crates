@@ -26,20 +26,22 @@
 //! Trigonometry goes through `libm` (see `clippy.toml` beside this crate), so
 //! coordinates and directions come out the same bits on every target.
 
+mod gloss;
 mod math;
 mod mesh;
 mod optics;
 mod render;
 mod sample;
 
+pub use gloss::Gloss;
 pub use math::{
     add, cross, dot, fract, grazing, length, mix, mul, reflect, saturate, scale, smoothstep, sub,
     unit, PI, TAU, V3,
 };
-pub use mesh::{Hit, Mesh, MeshError, MeshOptions, Node, Pose, Ray, ShadePoint, Triangle};
+pub use mesh::{Hit, Mesh, MeshError, MeshOptions, Node, Pose, Ray, ShadePoint, Span, Triangle};
 pub use optics::{
-    transport, transport_from_hit, transport_scattered, Boundary, Budget, Medium, Opaque, Pane,
-    Scatter, Surface, SURFACE_EPS,
+    transport, transport_from_hit, transport_scattered, Arriving, Boundary, Budget, Medium, Opaque,
+    Pane, Scatter, Surface, SURFACE_EPS,
 };
 pub use render::{render_rows_into, render_rows_sampled_into, Frame, Sampling, Shade};
 pub use sample::{hash32, Samples, DIMENSIONS};
@@ -108,8 +110,9 @@ mod tests {
             budget,
         );
         assert_eq!(once, twice);
-        // 4% Fresnel at normal incidence leaves 96% for the diffuse term.
-        assert!((once[0] - 0.48).abs() < 1e-5 && (once[1] - 0.24).abs() < 1e-5);
+        // A surface this rough reflects 1.6% face-on (Blender's reading,
+        // 0.01602: see `gloss.rs`), which leaves 98.4% for the diffuse term.
+        assert!((once[0] - 0.4920).abs() < 5e-4 && (once[1] - 0.2460).abs() < 5e-4);
         assert_eq!(whole.coverage[0], 1.0);
     }
 }

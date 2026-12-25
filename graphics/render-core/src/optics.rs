@@ -6,9 +6,9 @@
 //! [`Medium::AIR`] and the host's material callback decides opaque vs
 //! dielectric at every hit.
 
+use crate::gloss::Gloss;
 use crate::math::{
-    add, cross, dot, grazing, mix, mul, reflect, saturate, scale, smoothstep, sub, unit, PI, TAU,
-    V3,
+    add, cross, dot, grazing, mul, reflect, saturate, scale, smoothstep, sub, unit, PI, TAU, V3,
 };
 use crate::mesh::{Hit, Mesh, Ray, ShadePoint};
 
@@ -248,13 +248,37 @@ impl Budget {
     }
 }
 
+/// The light arriving at a surface point, as a host's `direct` gives it.
+///
+/// `irradiance` is all of it. `beam` is the part of that which comes from one
+/// direction, `toward` (a sun, say, already shadowed and already scaled by its
+/// cosine), which a rough gloss throws by direction where it spreads the rest
+/// evenly. A host with no such light gives a bare irradiance: a `V3` converts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Arriving {
+    pub irradiance: V3,
+    pub beam: V3,
+    pub toward: V3,
+}
+
+impl From<V3> for Arriving {
+    fn from(irradiance: V3) -> Self {
+        Self {
+            irradiance,
+            beam: [0.0; 3],
+            toward: [0.0, 0.0, 1.0],
+        }
+    }
+}
+
 /// Trace `ray` and transport its radiance.
 ///
 /// `material` decides the surface at each hit; `environment` returns radiance
 /// along a ray (with a blur width, 0 for sharp); `direct` returns *irradiance*
-/// at a point for a shading normal — the diffuse term divides by pi. The
-/// result is linear radiance.
-pub fn transport<M, E, D>(
+/// at a point for a shading normal — the diffuse term divides by pi — bare or
+/// as an [`Arriving`] that names the one beam in it. The result is linear
+/// radiance.
+pub fn transport<M, E, D, L>(
     mesh: &Mesh,
     ray: Ray,
     material: &M,
@@ -265,7 +289,8 @@ pub fn transport<M, E, D>(
 where
     M: Fn(&ShadePoint) -> Surface,
     E: Fn(Ray, f32) -> V3,
-    D: Fn(&ShadePoint, V3) -> V3,
+    D: Fn(&ShadePoint, V3) -> L,
+    L: Into<Arriving>,
 {
     let hit = mesh.trace(ray);
     transport_from_hit(mesh, ray, hit, material, environment, direct, budget)
@@ -273,7 +298,7 @@ where
 
 /// As [`transport`], with the primary hit already traced (the host needs it
 /// anyway to know whether the camera ray covered the pixel).
-pub fn transport_from_hit<M, E, D>(
+pub fn transport_from_hit<M, E, D, L>(
     mesh: &Mesh,
     ray: Ray,
     hit: Option<Hit>,
@@ -285,7 +310,8 @@ pub fn transport_from_hit<M, E, D>(
 where
     M: Fn(&ShadePoint) -> Surface,
     E: Fn(Ray, f32) -> V3,
-    D: Fn(&ShadePoint, V3) -> V3,
+    D: Fn(&ShadePoint, V3) -> L,
+    L: Into<Arriving>,
 {
     transport_scattered(
         mesh,
@@ -319,7 +345,7 @@ impl Scatter {
 /// `environment` is still asked about the mirror direction with the blur
 /// width, so a host's analytic lights stay free of sampling noise.
 #[allow(clippy::too_many_arguments)]
-pub fn transport_scattered<M, E, D>(
+pub fn transport_scattered<M, E, D, L>(
     mesh: &Mesh,
     ray: Ray,
     hit: Option<Hit>,
@@ -332,7 +358,8 @@ pub fn transport_scattered<M, E, D>(
 where
     M: Fn(&ShadePoint) -> Surface,
     E: Fn(Ray, f32) -> V3,
-    D: Fn(&ShadePoint, V3) -> V3,
+    D: Fn(&ShadePoint, V3) -> L,
+    L: Into<Arriving>,
 {
     assert!(
         (1..=64).contains(&budget.events),
@@ -392,19 +419,6 @@ fn dielectric(direction: V3, normal: V3, from: f32, to: f32) -> Split {
     }
 }
 
-/// Reflectance at grazing incidence for a surface of `roughness`.
-///
-/// A smooth surface mirrors everything edge-on; a rough one does not, because
-/// its microfacets shadow and mask each other there. This is the usual
-/// roughness-aware Schlick term (Lagarde's `fresnelSchlickRoughness`): the
-/// grazing limit falls from 1 toward `f0` as roughness rises, and never below
-/// `f0`, so normal incidence is untouched.
-#[inline]
-fn grazing_reflectance(f0: V3, roughness: f32) -> V3 {
-    let limit = 1.0 - roughness;
-    [f0[0].max(limit), f0[1].max(limit), f0[2].max(limit)]
-}
-
 /// The microfacet normal `scatter` picks round `normal` on a surface of
 /// `roughness`: a GGX facet for `alpha = roughness²`. The first point is how
 /// far it leans, the second which way; a zero lean is `normal` itself.
@@ -444,11 +458,12 @@ struct Walker<'a, M, E, D> {
     scatter: Scatter,
 }
 
-impl<M, E, D> Walker<'_, M, E, D>
+impl<M, E, D, L> Walker<'_, M, E, D>
 where
     M: Fn(&ShadePoint) -> Surface,
     E: Fn(Ray, f32) -> V3,
-    D: Fn(&ShadePoint, V3) -> V3,
+    D: Fn(&ShadePoint, V3) -> L,
+    L: Into<Arriving>,
 {
     fn walk(
         &self,
@@ -586,16 +601,31 @@ where
                         weight = scale(weight, 1.0 - layer);
                     }
                     sum = add(sum, mul(weight, opaque.emission));
-                    let fresnel = mix(opaque.f0, grazing_reflectance(opaque.f0, width), edge);
-                    let irradiance = (self.direct)(&point, n);
-                    let reflected = if matte {
-                        scale(irradiance, 1.0 / PI)
+                    let fresnel = Gloss::reflectance(opaque.f0, width, cosine);
+                    let Arriving {
+                        irradiance,
+                        beam,
+                        toward,
+                    } = (self.direct)(&point, n).into();
+                    // A wide lobe reads the light that arrives from all round
+                    // as the hemisphere's average, but one beam it throws by
+                    // direction: little back the way it came, much onward.
+                    let gloss = if matte {
+                        let thrown =
+                            Gloss::thrown(opaque.f0, width, n, scale(ray.dir, -1.0), toward);
+                        add(
+                            mul(fresnel, scale(sub(irradiance, beam), 1.0 / PI)),
+                            mul(beam, thrown),
+                        )
                     } else {
-                        blocked.unwrap_or_else(|| (self.environment)(bounce, width))
+                        mul(
+                            fresnel,
+                            blocked.unwrap_or_else(|| (self.environment)(bounce, width)),
+                        )
                     };
                     let diffuse = scale(mul(opaque.albedo, irradiance), 1.0 / PI);
                     let tint = sub([1.0; 3], fresnel);
-                    let lit = add(mul(tint, diffuse), mul(fresnel, reflected));
+                    let lit = add(mul(tint, diffuse), gloss);
                     return add(sum, mul(weight, lit));
                 }
             }
@@ -662,11 +692,19 @@ mod tests {
 
     #[test]
     fn a_metal_reflects_the_environment_at_normal_incidence() {
-        let surface = Surface::metal([0.25, 0.5, 0.75], 0.8);
+        // A smooth metal reflects its own colour face-on.
+        let surface = Surface::metal([0.25, 0.5, 0.75], 0.08);
         let out = shade_plane(surface, [1.0; 3], [0.0; 3]);
         assert!((out[0] - 0.25).abs() < 1e-5);
         assert!((out[1] - 0.5).abs() < 1e-5);
         assert!((out[2] - 0.75).abs() < 1e-5);
+        // A rough one reflects less, unless it reflects everything: at
+        // roughness 0.75 Blender reads 0.39169 off a 0.5 metal and 1.00003
+        // off a white one (`gloss.rs`).
+        let surface = Surface::metal([0.5, 1.0, 1.0], 0.75);
+        let out = shade_plane(surface, [1.0; 3], [0.0; 3]);
+        assert!((out[0] / 0.39169 - 1.0).abs() < 0.03, "{out:?}");
+        assert!((out[1] - 1.0).abs() < 1e-5, "{out:?}");
     }
 
     #[test]
@@ -809,10 +847,17 @@ mod tests {
         let smooth = reflectance(Surface::paint([0.0; 3], 0.0));
         let rough = reflectance(Surface::paint([0.0; 3], 1.0));
         assert!(smooth[0] > 0.5, "{smooth:?}");
-        assert!((rough[0] - 0.04).abs() < 1e-5, "{rough:?}");
-        // Roughness never takes a surface below its normal-incidence figure.
-        let metal = reflectance(Surface::metal([0.9, 0.6, 0.3], 1.0));
-        assert!((metal[0] - 0.9).abs() < 1e-5 && (metal[2] - 0.3).abs() < 1e-5);
+        // Blender reads 0.05693 off the roughest non-metal at 8 degrees and
+        // 0.07045 at 4 (`gloss.rs`); this view lies between them.
+        assert!(rough[0] > 0.05693 && rough[0] < 0.07045, "{rough:?}");
+        // A 0.5 metal reads 0.42281 and 0.45902 there: roughness takes it
+        // below its face-on colour. A white one reflects everything.
+        let metal = reflectance(Surface::metal([0.5, 1.0, 1.0], 1.0));
+        assert!(
+            metal[0] > 0.42281 * 0.97 && metal[0] < 0.45902 * 1.03,
+            "{metal:?}"
+        );
+        assert!((metal[1] - 1.0).abs() < 1e-5, "{metal:?}");
     }
 
     #[test]
