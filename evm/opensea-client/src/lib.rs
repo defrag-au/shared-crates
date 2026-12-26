@@ -39,8 +39,14 @@
 //! NFT pages answer `401`. [`OpenseaClient::without_key`] exists for that public
 //! subset — it is not a way to avoid the key for the rest.
 
+mod accounts;
+mod drops;
+mod offers;
 mod types;
 
+pub use accounts::*;
+pub use drops::*;
+pub use offers::*;
 pub use types::*;
 
 use std::time::Duration;
@@ -198,12 +204,83 @@ impl OpenseaClient {
         slug: &str,
         limit: Option<u32>,
     ) -> Result<BestListings, OpenseaError> {
-        self.get_json(&format!(
+        self.best_listings_page(slug, limit, None).await
+    }
+
+    /// The same endpoint, one page at `cursor` — the previous page's `next`, passed back
+    /// unchanged. A browse book pages until `next` is absent; a floor check reads one page.
+    pub async fn best_listings_page(
+        &self,
+        slug: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<BestListings, OpenseaError> {
+        let mut path = format!(
             "/listings/collection/{}/best?limit={}",
             encode_query_value(slug),
             limit.unwrap_or(10)
-        ))
-        .await
+        );
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
+    /// `GET /offers/collection/{slug}/all` — one page of the collection's live offers,
+    /// highest first: on one token, on traits and on the whole collection. `limit` is at
+    /// most 100; `cursor` is the previous page's `next`, passed back unchanged.
+    pub async fn collection_offers_page(
+        &self,
+        slug: &str,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+    ) -> Result<OffersPage, OpenseaError> {
+        let mut path = format!(
+            "/offers/collection/{}/all?limit={}",
+            encode_query_value(slug),
+            limit.unwrap_or(100).min(100)
+        );
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
+    /// `GET /offers/collection/{slug}/traits` — one page of the live offers on one trait,
+    /// highest first. The whole of that trait's offers, however long the collection's book:
+    /// what [`collection_offers_page`](Self::collection_offers_page) cannot promise once a
+    /// reader stops paging it.
+    pub async fn trait_offers_page(
+        &self,
+        slug: &str,
+        trait_type: &str,
+        value: &str,
+        cursor: Option<&str>,
+    ) -> Result<OffersPage, OpenseaError> {
+        let mut path = format!(
+            "/offers/collection/{}/traits?type={}&value={}&limit=100",
+            encode_query_value(slug),
+            encode_query_value(trait_type),
+            encode_query_value(value),
+        );
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
+    }
+
+    /// `GET /offers/collection/{slug}` — one page of the live offers on the whole
+    /// collection (any token), and none on a trait or a single token.
+    pub async fn collection_wide_offers_page(
+        &self,
+        slug: &str,
+        cursor: Option<&str>,
+    ) -> Result<OffersPage, OpenseaError> {
+        let mut path = format!("/offers/collection/{}?limit=100", encode_query_value(slug));
+        if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+            path.push_str(&format!("&next={}", encode_query_value(cursor)));
+        }
+        self.get_json(&path).await
     }
 
     /// `GET /events/collection/{slug}` — one page of events of `kinds`, newest first, after
@@ -248,18 +325,21 @@ impl OpenseaClient {
         .await
     }
 
-    /// The escape hatch: any `/api/v2` path, with your own type, using this
-    /// client's key, timeouts and error handling.
+    /// `POST /nfts/batch` — up to a page of tokens in one request.
     ///
-    /// This is how an endpoint gets adopted — call it with a candidate type,
-    /// confirm the shape against the live answer, then move it into [`types`]
-    /// with a fixture. `path` is relative to [`BASE_URL`] and includes its own
-    /// query string.
-    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, OpenseaError> {
-        let url = format!("{BASE_URL}{path}");
+    /// The only endpoint that carries rarity for a whole page: a collection's
+    /// NFT list has no `rarity` on any entry (verified in the fixture), while
+    /// every `NftDetailed` here does. Tokens OpenSea does not hold are omitted
+    /// from the answer, so a caller joins the result by identifier.
+    pub async fn nfts_batch(
+        &self,
+        identifiers: &[NftIdentifier<'_>],
+    ) -> Result<Vec<NftDetails>, OpenseaError> {
+        let url = format!("{BASE_URL}/nfts/batch");
+        let body = NftBatchRequest { identifiers };
         let response = self
             .client
-            .request_text_with_details::<()>(HttpMethod::GET, &url, None)
+            .request_text_with_details(HttpMethod::POST, &url, Some(&body))
             .await?;
 
         if !(200..300).contains(&response.status_code) {
@@ -274,8 +354,44 @@ impl OpenseaClient {
             });
         }
 
-        Ok(serde_json::from_str(&response.data)?)
+        let batch: NftBatchResponse = serde_json::from_str(&response.data)?;
+        Ok(batch.nfts)
     }
+
+    /// The escape hatch: any `/api/v2` path, with your own type, using this
+    /// client's key, timeouts and error handling.
+    ///
+    /// This is how an endpoint gets adopted — call it with a candidate type,
+    /// confirm the shape against the live answer, then move it into [`types`]
+    /// with a fixture. `path` is relative to [`BASE_URL`] and includes its own
+    /// query string.
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, OpenseaError> {
+        let url = format!("{BASE_URL}{path}");
+        let response = self
+            .client
+            .request_text_with_details::<()>(HttpMethod::GET, &url, None)
+            .await?;
+        decode(response)
+    }
+}
+
+/// A response decoded into `T`, or the error it carries: a rate limit with its
+/// `retry-after`, or OpenSea's own reasons for a refusal.
+fn decode<T: DeserializeOwned>(
+    response: http_client::ResponseDetails<String>,
+) -> Result<T, OpenseaError> {
+    if !(200..300).contains(&response.status_code) {
+        if response.status_code == 429 {
+            return Err(OpenseaError::RateLimited {
+                retry_after_seconds: response.retry_after_seconds(),
+            });
+        }
+        return Err(OpenseaError::Api {
+            status: response.status_code,
+            errors: parse_errors(&response.data),
+        });
+    }
+    Ok(serde_json::from_str(&response.data)?)
 }
 
 /// The path of one token. Percent-encoded per segment: an ERC-1155 id is not

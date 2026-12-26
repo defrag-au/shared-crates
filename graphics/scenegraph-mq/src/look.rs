@@ -78,6 +78,19 @@ pub struct Bloom {
     pub intensity: f32,
     /// Blur radius, as a fraction of the frame's height.
     pub radius: f32,
+    pub spread: BloomSpread,
+}
+
+/// Which way a [`Bloom`] spreads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BloomSpread {
+    /// Across the frame only, twice as far. What every look drew before
+    /// [`BloomSpread::Round`]: macroquad puts a queued draw's uniforms back
+    /// when it flushes, which undid the turn set for the passes down.
+    #[default]
+    Across,
+    /// Evenly, across and down.
+    Round,
 }
 
 /// A planar mirror: the scene reflected in one plane, added onto the lit
@@ -162,6 +175,10 @@ pub struct Glow {
     pub edge: f32,
     /// Brightness multiplier facing the eye.
     pub centre: f32,
+    /// White light the body scatters on top of its own colour, linear, where
+    /// it faces the eye: what bubbles and air do to a lit tank. 0 is none.
+    /// It reaches as far as the body is opaque, so a wisp takes little.
+    pub scatter: f32,
 }
 
 /// Shadow maps for the spot lamps: each of the first
@@ -198,6 +215,20 @@ pub struct Tone {
     /// maps mid-grey up and crushes the toe, and this is how a look keeps
     /// its brightness across the change.
     pub exposure: f32,
+    pub curve: ToneCurve,
+}
+
+/// Which film a [`Tone`] develops on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneCurve {
+    /// The ACES fit ([`aces`]), channel by channel: contrasty, and a bright
+    /// colour stays saturated until it clips.
+    #[default]
+    Aces,
+    /// Blender's AgX with its Punchy look ([`agx_punchy`]): a bright colour
+    /// pales towards white as film does. For a scene judged against a
+    /// Blender render.
+    AgxPunchy,
 }
 
 /// Low-lying haze: fog that thickens towards a floor, on top of [`Fog`].
@@ -223,6 +254,40 @@ pub struct Haze {
 pub fn aces(x: f32) -> f32 {
     let x = x.max(0.0);
     ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+}
+
+/// AgX with the Punchy look, for one linear colour, out as display sRGB:
+/// Wrensch's fit of Sobotka's curve (a wide-gamut inset, a log2 exposure
+/// range, a sigmoid, the look's power and saturation, then the outset).
+/// `COMPOSITE_FRAGMENT` spells the same numbers.
+pub fn agx_punchy(rgb: [f32; 3]) -> [f32; 3] {
+    const MIN_EV: f32 = -12.473_93;
+    const MAX_EV: f32 = 4.026_069;
+    let [r, g, b] = rgb.map(|c| c.max(0.0));
+    let inset = [
+        0.842_479 * r + 0.078_433_6 * g + 0.079_223_7 * b,
+        0.042_328_2 * r + 0.878_468_6 * g + 0.079_166_1 * b,
+        0.042_375_7 * r + 0.078_433_6 * g + 0.879_143 * b,
+    ];
+    let curved = inset.map(|c| {
+        let x = ((c.max(1e-10).log2() - MIN_EV) / (MAX_EV - MIN_EV)).clamp(0.0, 1.0);
+        let x2 = x * x;
+        let x4 = x2 * x2;
+        let y = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x
+            + 0.4298 * x2
+            + 0.1191 * x
+            - 0.002_32;
+        // Punchy: deeper shadows, then more colour.
+        y.max(0.0).powf(1.35)
+    });
+    let luma = 0.2126 * curved[0] + 0.7152 * curved[1] + 0.0722 * curved[2];
+    let [r, g, b] = curved.map(|c| luma + (c - luma) * 1.4);
+    [
+        1.196_879 * r - 0.098_020_9 * g - 0.099_029_7 * b,
+        -0.052_896_9 * r + 1.151_903_1 * g - 0.098_961_2 * b,
+        -0.052_971_6 * r - 0.098_043_5 * g + 1.151_073_7 * b,
+    ]
+    .map(|c| c.clamp(0.0, 1.0))
 }
 
 /// The final grade, applied in the composite.
@@ -338,6 +403,7 @@ impl Look {
             glow: Some(Glow {
                 edge: 0.40,
                 centre: 1.30,
+                scatter: 0.0,
             }),
             ambient: Ambient {
                 sky: [0.07, 0.08, 0.10],
@@ -368,8 +434,12 @@ impl Look {
                 knee: 0.25,
                 intensity: 1.1,
                 radius: 0.014,
+                spread: BloomSpread::Across,
             }),
-            tone: Some(Tone { exposure: 1.05 }),
+            tone: Some(Tone {
+                exposure: 1.05,
+                curve: ToneCurve::Aces,
+            }),
             grade: Grade {
                 exposure: 1.1,
                 contrast: 1.0,
@@ -457,5 +527,29 @@ mod tests {
         // at 1, where a clip would make them equal.
         assert!(aces(2.0) - aces(1.0) > 0.05);
         assert!(aces(1000.0) > 0.999);
+    }
+
+    /// AgX keeps greys grey, never falls as light rises, and pales a bright
+    /// saturated colour where ACES leaves it pure.
+    #[test]
+    fn agx_is_neutral_monotonic_and_pales_bright_colour() {
+        let mut last = 0.0;
+        for i in 0..=400 {
+            let [r, g, b] = agx_punchy([i as f32 * 0.04; 3]);
+            assert!((r - g).abs() < 0.01 && (g - b).abs() < 0.01, "{r} {g} {b}");
+            assert!(g >= last - 1e-4, "falls at {i}: {g} < {last}");
+            last = g;
+        }
+        assert!(agx_punchy([0.0; 3])[1] < 0.01 && last > 0.9, "{last}");
+        let [r, g, _] = agx_punchy([8.0, 0.0, 0.0]);
+        assert!(r > g && g > 0.1, "{r} {g}");
+        assert_eq!(aces(0.0), 0.0);
+    }
+
+    /// The default film is the one every look had before there were two.
+    #[test]
+    fn rich_still_develops_on_aces() {
+        let tone = Look::rich([0.0; 3], 10.0).tone.unwrap();
+        assert_eq!(tone.curve, ToneCurve::Aces);
     }
 }

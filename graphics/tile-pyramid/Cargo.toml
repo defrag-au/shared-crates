@@ -1,0 +1,9 @@
+[package]
+name = "tile-pyramid"
+description = "A picture as a pyramid of tiles, and the pan-and-zoom view over it. Pure: no image code, no renderer, no I/O, so the cutter, a macroquad viewer and a worker can share it."
+version.workspace = true
+authors.workspace = true
+edition = "2021"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }

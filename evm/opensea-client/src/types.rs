@@ -277,6 +277,24 @@ pub struct Trait {
     pub value: String,
 }
 
+/// The rarity block of an `NftDetailed` — fixture `nft_sentience_4860.json`.
+///
+/// `strategy_id` + `strategy_version` name **whose** ranking this is, which is
+/// the whole reason to read the block: `openrarity` `1.0` is OpenRarity's own
+/// scheme, and anything else is a scheme we must attribute to OpenSea rather
+/// than to us. `rank` is `null` for a token OpenSea has not scored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rarity {
+    /// 1 is rarest. `null` when this token has no rank under the collection's
+    /// strategy.
+    #[serde(default)]
+    pub rank: Option<i64>,
+    /// `"openrarity"`, observed. Kept a string: the set is OpenSea's to extend.
+    pub strategy_id: String,
+    /// `"1.0"`, observed.
+    pub strategy_version: String,
+}
+
 /// One NFT of `GET /chain/{chain}/contract/{address}/nfts` — fixture
 /// `contract_stonkbrokers_nfts_page.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -365,6 +383,11 @@ pub struct NftDetails {
     /// The complete trait set. Absent and empty mean the same thing.
     #[serde(default)]
     pub traits: Vec<Trait>,
+    /// OpenSea's own rarity block. Absent on the list endpoint, present on this
+    /// one and on the batch response; `None` where OpenSea has not scored the
+    /// token.
+    #[serde(default)]
+    pub rarity: Option<Rarity>,
 }
 
 impl NftDetails {
@@ -396,6 +419,37 @@ impl NftDetails {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NftResponse {
     pub nft: NftDetails,
+}
+
+// ============================================================================
+// POST /nfts/batch
+// ============================================================================
+
+/// One identifier of `POST /nfts/batch` — chain, contract, token id.
+///
+/// Borrowed because the caller builds a batch per page and the strings come
+/// from its own rows; a batch is not a value worth owning twice.
+#[derive(Debug, Clone, Serialize)]
+pub struct NftIdentifier<'a> {
+    pub chain: &'a str,
+    pub contract_address: &'a str,
+    pub token_id: &'a str,
+}
+
+/// The request body: `{"identifiers":[…]}`.
+#[derive(Debug, Clone, Serialize)]
+pub struct NftBatchRequest<'a> {
+    pub identifiers: &'a [NftIdentifier<'a>],
+}
+
+/// The 200 body of `POST /nfts/batch`.
+///
+/// Tokens OpenSea does not have are **silently omitted**, so the response is a
+/// subset of what was asked for and a caller must key it by identifier rather
+/// than by position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NftBatchResponse {
+    pub nfts: Vec<NftDetails>,
 }
 
 // ============================================================================
@@ -484,6 +538,171 @@ pub struct ListingParameters {
     /// Unix seconds, as a string.
     #[serde(rename = "endTime", default)]
     pub end_time: Option<String>,
+}
+
+// ============================================================================
+// GET /offers/collection/{slug}/all
+// ============================================================================
+
+/// `GET /offers/collection/{slug}/all` — fixture `offers_all_syndicaterh.json`.
+///
+/// Every live offer on a collection, highest first: offers on one token, on a set of traits
+/// and on the whole collection, in one list. Verified 2026-12-16 against Syndicate on
+/// Robinhood: 120 offers across two pages of 100 (61 on a token, 51 on the collection, 8 on
+/// traits), all in WETH.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OffersPage {
+    pub offers: Vec<Offer>,
+    /// The cursor for the next page; absent on the last.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// One live offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub order_hash: String,
+    /// OpenSea's chain slug — `"robinhood"` in the capture.
+    pub chain: String,
+    /// The token an offer on one token names. A trait or collection offer carries the
+    /// contract with a null `identifier`.
+    #[serde(default)]
+    pub asset: Option<OfferAsset>,
+    /// What a trait or collection offer covers; `null` on an offer for one token.
+    #[serde(default)]
+    pub criteria: Option<OfferCriteria>,
+    /// How many tokens the offer will still buy.
+    #[serde(default)]
+    pub remaining_quantity: Option<u32>,
+    /// What the offer pays per token, before the fees taken from it.
+    pub price_per_item: ListingAmount,
+    /// `"ACTIVE"` in the capture.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub protocol_data: Option<OfferProtocolData>,
+}
+
+/// The token an offer is for, when it is for one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferAsset {
+    /// The token id, as a decimal string; null on a trait or collection offer.
+    #[serde(default)]
+    pub identifier: Option<String>,
+    /// The contract, lower-case hex.
+    pub contract: String,
+}
+
+/// What a trait or collection offer covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferCriteria {
+    /// The traits every covered token carries; null on a collection offer.
+    #[serde(default)]
+    pub traits: Option<Vec<OfferTrait>>,
+    /// The covered token ids: `"*"` for the whole collection, otherwise a comma-separated
+    /// list in which an entry may be a `first:last` range. OpenSea resolves a trait offer to
+    /// its tokens here, so a reader never has to match traits itself.
+    #[serde(default)]
+    pub encoded_token_ids: Option<String>,
+}
+
+/// One trait a trait offer asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferTrait {
+    #[serde(rename = "type")]
+    pub trait_type: String,
+    pub value: String,
+}
+
+/// The Seaport order behind an offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferProtocolData {
+    pub parameters: OfferParameters,
+}
+
+/// The order's parameters, narrowed to who offers, what, and the fees taken from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferParameters {
+    /// The wallet the offer is from, lower-case hex.
+    pub offerer: String,
+    /// What the offerer gives: the payment, once, for every token the offer will buy.
+    #[serde(default)]
+    pub offer: Vec<SeaportItem>,
+    /// What must be paid out of it: the tokens to the offerer, and the marketplace and
+    /// creator fees as payment-token items.
+    #[serde(default)]
+    pub consideration: Vec<SeaportItem>,
+    /// Unix seconds, as a string.
+    #[serde(rename = "endTime", default)]
+    pub end_time: Option<String>,
+}
+
+/// One Seaport offer or consideration item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeaportItem {
+    /// Seaport's item type: 0 native, 1 ERC-20, 2 ERC-721, 4 ERC-721 by criteria.
+    #[serde(rename = "itemType")]
+    pub item_type: u8,
+    pub token: String,
+    #[serde(rename = "startAmount", with = "wasm_safe_serde::u128_required")]
+    pub start_amount: u128,
+}
+
+impl SeaportItem {
+    /// Whether this item is a payment (the native coin or an ERC-20) rather than a token.
+    pub fn is_payment(&self) -> bool {
+        matches!(self.item_type, 0 | 1)
+    }
+}
+
+impl Offer {
+    /// The wallet the offer is from, lower-case hex.
+    pub fn offerer(&self) -> Option<&str> {
+        Some(self.protocol_data.as_ref()?.parameters.offerer.as_str())
+    }
+
+    /// When the offer lapses, unix seconds — the order's `endTime`.
+    pub fn ends_at(&self) -> Option<u64> {
+        self.protocol_data
+            .as_ref()?
+            .parameters
+            .end_time
+            .as_deref()?
+            .parse()
+            .ok()
+    }
+
+    /// What a seller receives per token after the fees the order takes from the payment,
+    /// in the payment's smallest unit.
+    ///
+    /// The fees are the consideration's payment items; they are stated for the whole order,
+    /// so they are taken in proportion: `per_item × (1 − fees ÷ offered)`. `None` when the
+    /// order is not readable that way, in which case a reader shows the gross price.
+    pub fn net_per_item(&self) -> Option<u128> {
+        let parameters = &self.protocol_data.as_ref()?.parameters;
+        let offered: u128 = parameters
+            .offer
+            .iter()
+            .filter(|item| item.is_payment())
+            .map(|item| item.start_amount)
+            .sum();
+        if offered == 0 {
+            return None;
+        }
+        let fees: u128 = parameters
+            .consideration
+            .iter()
+            .filter(|item| item.is_payment())
+            .map(|item| item.start_amount)
+            .sum();
+        let kept = offered.checked_sub(fees)?;
+        let per_item = self.price_per_item.value;
+        // per_item × kept ÷ offered without overflowing: both factors are wei-scale, so
+        // divide first and add back the remainder's share.
+        let whole = per_item / offered * kept;
+        let part = (per_item % offered).checked_mul(kept)? / offered;
+        Some(whole + part)
+    }
 }
 
 // ============================================================================

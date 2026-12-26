@@ -28,10 +28,10 @@
 //!    doesn't leak into logs.
 
 use authorizations::{SessionClaims, mint_token};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use worker_stack::worker::*;
 
-use crate::GuildRoleConfig;
+use crate::{GuildRead, GuildRoleConfig};
 
 /// Deployment settings the consuming worker supplies (from wrangler vars +
 /// secrets). Kept separate from the checked-in [`GuildRoleConfig`] because
@@ -92,17 +92,18 @@ pub async fn handle_callback(
     let display_name = user.global_name.clone().or_else(|| user.username.clone());
 
     // 3. Roles per configured guild (config = allowlist). A guild the user
-    //    isn't in / that the endpoint refuses just contributes no roles.
+    //    isn't in / that the endpoint refuses just contributes no roles, and
+    //    its status is kept to say which of the two it was.
     let mut roles_by_guild: HashMap<String, Vec<String>> = HashMap::new();
+    let mut refused_by_guild: HashMap<String, u16> = HashMap::new();
     for guild_id in config.guild_ids() {
         let member_url = format!("https://discord.com/api/v10/users/@me/guilds/{guild_id}/member");
         match discord_get::<GuildMember>(&access_token, &member_url).await {
             Ok(m) => {
                 roles_by_guild.insert(guild_id.to_string(), m.roles);
             }
-            Err(_) => {
-                // Not a member, or the endpoint declined (e.g. bot absent) —
-                // no grants from this guild.
+            Err(e) => {
+                refused_by_guild.insert(guild_id.to_string(), e.status);
             }
         }
     }
@@ -111,12 +112,13 @@ pub async fn handle_callback(
     //    person an administrator/manage-server here". A guild the user is not
     //    in simply isn't in the list. Failure leaves the role grants working.
     let mut permissions_by_guild: HashMap<String, u64> = HashMap::new();
-    if let Ok(guilds) = discord_get::<Vec<DiscordGuild>>(
+    let guilds = discord_get::<Vec<DiscordGuild>>(
         &access_token,
         "https://discord.com/api/v10/users/@me/guilds",
     )
-    .await
-    {
+    .await;
+    let guilds_listed = guilds.is_ok();
+    if let Ok(guilds) = guilds {
         for guild in guilds {
             let mut permissions = guild
                 .permissions
@@ -148,8 +150,26 @@ pub async fn handle_callback(
         })
         .map(|s| s.guild_id.clone());
 
+    // How each guild's read went, for the app to say why access is missing. An
+    // unlisted guild is left out: naming it here would advertise it.
+    let mut guild_reads: BTreeMap<String, String> = BTreeMap::new();
+    for server in config.servers.iter().filter(|s| !s.unlisted) {
+        let status = match refused_by_guild.get(&server.guild_id) {
+            Some(status) => Err(*status),
+            None => Ok(()),
+        };
+        let listed = guilds_listed.then(|| permissions_by_guild.contains_key(&server.guild_id));
+        let read = GuildRead::of(status, listed);
+        let label = server.display_label();
+        if let GuildRead::Failed(status) = read {
+            console_warn!("discord-auth: roles in {label} not read: status {status}");
+        }
+        guild_reads.insert(label.to_string(), read.to_string());
+    }
+
     // 6. Mint session.
     let claims = SessionClaims {
+        guild_reads,
         guild: granted_via,
         name: display_name,
         avatar: user.avatar.clone(),
@@ -283,21 +303,47 @@ async fn exchange_code(code: &str, settings: &CallbackSettings<'_>) -> Result<St
     Ok(parsed.access_token)
 }
 
+/// A Discord read that gave nothing: its HTTP status (0 when there was no
+/// usable answer), and what happened.
+struct GetError {
+    status: u16,
+    detail: String,
+}
+
+impl std::fmt::Display for GetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl From<Error> for GetError {
+    fn from(e: Error) -> Self {
+        Self {
+            status: 0,
+            detail: e.to_string(),
+        }
+    }
+}
+
 /// Authenticated GET against the Discord API with a user Bearer token.
-async fn discord_get<T: serde::de::DeserializeOwned>(access_token: &str, url: &str) -> Result<T> {
+async fn discord_get<T: serde::de::DeserializeOwned>(
+    access_token: &str,
+    url: &str,
+) -> std::result::Result<T, GetError> {
     let headers = Headers::new();
     headers.set("Authorization", &format!("Bearer {access_token}"))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Get).with_headers(headers);
     let request = Request::new_with_init(url, &init)?;
     let mut resp = Fetch::Request(request).send().await?;
-    if resp.status_code() != 200 {
-        return Err(Error::RustError(format!(
-            "GET {url} -> {}",
-            resp.status_code()
-        )));
+    let status = resp.status_code();
+    if status != 200 {
+        return Err(GetError {
+            status,
+            detail: format!("GET {url} -> {status}"),
+        });
     }
-    resp.json().await
+    Ok(resp.json().await?)
 }
 
 #[derive(serde::Deserialize)]

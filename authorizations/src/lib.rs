@@ -285,6 +285,11 @@ pub struct SessionClaims {
     /// project's own guilds, which a flat set cannot answer.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub guild_ent: BTreeMap<String, Vec<String>>,
+    /// How reading the holder's roles went at sign-in, keyed by the community's
+    /// display label: `discord-auth`'s `GuildRead`, as text. Display only — it
+    /// says why access was not granted, and grants nothing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guild_reads: BTreeMap<String, String>,
 }
 
 impl SessionClaims {

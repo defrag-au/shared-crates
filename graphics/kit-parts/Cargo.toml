@@ -1,0 +1,14 @@
+[package]
+name = "kit-parts"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+publish = false
+description = "A kit-mesh model as parts and placements for instancing, with the surface (welded, angle-smoothed normals) and the ink edges (borders, creases, material boundaries, silhouettes) a renderer needs to shade and line it as Blender does, and a closed-solid report (boundary, flipped and non-manifold edges, shells, volume) a generator can assert. Pure: no renderer, no I/O, no wasm-bindgen."
+
+[dependencies]
+kit-mesh = { path = "../kit-mesh" }
+# Trigonometry that is the same bits on every target, as kit-mesh's: the crease
+# and smoothing thresholds decide which edges are inked.
+libm = "0.2"
+serde = { workspace = true, features = ["derive"] }

@@ -28,7 +28,12 @@ members = [
     "openai-client",
     "perf-probe",
     "pinata",
-    "ipfs-cid",
+    # Where published content lives and how it is addressed: IPFS CIDs
+    # (worked out from the bytes), Arweave ids, and a location URI over both.
+    "storage-core",
+    # Query-plan guards for SQLite-backed stores. Dev-only in consumers, so
+    # `rusqlite` never reaches a wasm graph.
+    "db-plans",
     "test-utils",
     "tx-grammar",
     "tx-insights",
@@ -37,6 +42,9 @@ members = [
     "worker-stack",
     "worker-utils",
     "asset-rarity",
+    # A verifiable random draw from a public seed (`fair-draw/v1`): the
+    # shuffle `reveal/v1` and anything else that must prove its randomness use.
+    "fair-draw",
     # Games: replay verification and lockstep rooms. The macroquad game layer
     # now lives in `macroquad-kit`; the pure game crates stay here.
     "gaming/*",
@@ -94,6 +102,9 @@ members = [
     "pipeline/*",
     "compositor/*",
 ]
+# Under `evm/*` but not a crate: the project entity's Solidity contracts, a
+# Foundry project.
+exclude = ["evm/entity-contracts"]
 resolver = "2"
 
 [workspace.package]
@@ -115,6 +126,9 @@ tower-http = { version = "0.6" }
 gloo-net = "0.6.0"
 indexmap = { version = "2.0", features = ["serde"] }
 phf = { version = "0.11", features = ["macros"] }
+# `bundled` compiles SQLite from source: the test harness must not depend on a
+# system libsqlite3 being present in every devshell that runs the suite.
+rusqlite = { version = "0.41", features = ["bundled"] }
 # JSON Schema derived from the type that parses the arguments, so a tool's
 # declaration and its reader are the same definition. Already in the tree
 # transitively; taking it directly adds nothing to the build.
@@ -233,6 +247,12 @@ discord-auth = { path = "discord-auth" }
 # and the client drags an HTTP stack.
 discord-message = { path = "discord-message" }
 cardano-tx = { path = "cardano-tx" }
+# EVM values and calls with no runtime — split from `evm-chain-reader` so a
+# macroquad client can encode and check a transaction without the reader's
+# HTTP stack (which brings wasm-bindgen on wasm32).
+evm-core = { path = "evm/evm-core" }
+fair-draw = { path = "fair-draw" }
+storage-core = { path = "storage-core" }
 worker_utils = { path = "worker-utils" }
 # Frame-cost + in-flight-work counters. Pure std, no runtime — so `browser-fetch`
 # can increment a gauge without taking a dependency on any UI framework, and the

@@ -1,0 +1,11 @@
+# Colour transforms must be the same bits on every target: `f32`'s own
+# log2/pow call the platform's maths library, which rounds differently on
+# macOS, Linux and wasm. Use `libm` instead.
+disallowed-methods = [
+    { path = "f32::sin", reason = "platform-dependent rounding: use libm::sinf" },
+    { path = "f32::cos", reason = "platform-dependent rounding: use libm::cosf" },
+    { path = "f32::exp", reason = "platform-dependent rounding: use libm::expf" },
+    { path = "f32::ln", reason = "platform-dependent rounding: use libm::logf" },
+    { path = "f32::log2", reason = "platform-dependent rounding: use libm::log2f" },
+    { path = "f32::powf", reason = "platform-dependent rounding: use libm::powf" },
+]

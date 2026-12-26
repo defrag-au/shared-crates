@@ -149,8 +149,9 @@ or write it ourselves" is not a set of options.
   only after that invocation fails, and say which one you tried. `git show` and `git blame` have
   no `at-recall` verb yet — say so rather than widening the habit silently. Use `--no-pager` for
   any git read that remains.
-- Branching for work is fine when it helps. Creating a branch rewrites nothing I have to
-  unpick.
+- Ask me to create or switch branches too. If the work needs a branch, for example because the
+  checkout is on `main`, stop, give me the command and a suggested name, and continue once I
+  confirm.
 - If you change the index by accident, undo exactly that and say so.
 - Also: no `[skip ci]`, `--no-verify` or bypassing hooks without asking · no amend or
   force-push · do not commit artefacts `.gitignore` excludes, even when they are up to date ·
@@ -538,6 +539,30 @@ nix develop -c cargo tree --target wasm32-unknown-unknown -p <crate>
   tree, not the direct dependency.
 
 
+## Link another repository's data from a doc; do not copy it
+<!-- rule: rules/org/defrag/link-dont-copy-across-repos -->
+
+A doc describing data that another repository owns, or a page generated from it, → **link to it,
+do not copy it in.** Keep only what the doc itself owns.
+
+- **Link the source and its readable form.** The source is the file on GitHub
+  (`https://github.com/defrag-au/<repo>/blob/main/<path>`). The readable form is the generated or
+  published page, usually a `docs.augmint.bot` book page. Put the sibling-checkout path beside a
+  published link, as `docs-and-strategy/books/<book>/<page>.md`, for readers working offline or
+  behind Cloudflare Access.
+- **Keep the content the doc owns.** That is writers' readings, decisions and their history, and
+  rationale. A table that mixes owned columns with copied ones becomes a table of the owned
+  columns, keyed by the stable identifier (a name or code), with the copied columns replaced by
+  the link.
+- **Say how the pin relates.** If the repository consumes the data by git rev, say so: the
+  published page can run ahead of what this repository builds until the pin moves.
+- **No copied counts.** "The lexicon stands at 2,298 roots" is stale by the next data edit. Link
+  to where the current number is generated.
+
+Before writing a cross-repo doc path, find which repository owns the file now. After a crate
+moves, sweep the old path with `at-peek` across every doc that referenced it.
+
+
 ## Every macroquad modal draws through the widgets' sheet chrome, and a better look upgrades it
 <!-- rule: rules/org/defrag/macroquad-one-modal-chrome -->
 
@@ -621,6 +646,10 @@ Each trap below compiles, runs, and shows a wrong picture with no error.
   through `Capture::save`, which writes opaque.
 - **A capture is only the size you asked for if the window is.** Take the viewport from
   `harness::Args::viewport`.
+- **Every capture opens a window unless `window_conf` goes through the harness.** Build the
+  `Conf` with `harness::Args::read().window_conf(Conf { .. })`: a `--shot` then renders
+  offscreen and no window is created. A bare `Conf` captures correctly and takes the user's
+  focus every time. `--frame-log` and `--seconds` runs need a real window: ask before running one.
 - **Every new glyph re-uploads the whole font atlas.** Run the screen through
   `macroquad_gamekit::app::run` (the glyph gate) and load fonts with `load_font`.
 - **Text queued before the atlas grows vanishes.** The gate grows it between frames; `Baker`
@@ -637,6 +666,9 @@ Each trap below compiles, runs, and shows a wrong picture with no error.
   `MeasureAt(pixel_scale)`.
 - **Text centred by its size or line box sits high.** Place by midlines: `Painter::text_in`,
   `Painter::stack_in`, `text_mid`/`mono_mid`. The catalogue's "Text placement" section lists them.
+- **A glyph missing from a subset face is dropped silently**, and the capture report still says
+  "None found". The org's `*-latin.ttf` faces cover Latin-1 (`·`, `é`), not `→ ≈ − … —`. Write
+  drawn strings in ASCII or Latin-1, or load a face that has the glyph.
 - **Images decode from PNG and TGA only.** Convert art to PNG at build time.
 - **With `high_dpi`, touches are device pixels and the mouse is points.** Convert once through
   `Viewport::to_design`; for several fingers use `macroquad_widgets::touch_points()`.

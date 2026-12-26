@@ -7,6 +7,34 @@ use std::{
 #[cfg(feature = "openapi")]
 use utoipa::ToSchema;
 
+/// Between the segments of a nested trait's category: a group inside a
+/// trait slot (`"attributes": {"Gear": {"Body": "Elemental Armor"}}`) is the
+/// category `"Gear / Body"`.
+///
+/// The category stays one string, so every consumer that keys on it — the
+/// trait schema, bitmaps, filters, rarity — works unchanged and a sub-key can
+/// never collide with a top-level one (`Gear / Body` beside `Body`). A UI that
+/// wants to show the group splits it with [`trait_path`]. ASCII, because the
+/// faces the apps draw with carry the Latin subsets; and colon-free, because a
+/// schema key is `"<category>:<value>"`.
+pub const TRAIT_PATH_SEP: &str = " / ";
+
+/// How deep a trait slot's groups are followed: `Gear / Body` is one level,
+/// `Gear / Weapon / Grip` two. Anything deeper is not read, as no group was
+/// before nesting was.
+pub const TRAIT_PATH_MAX_DEPTH: usize = 3;
+
+/// The category for `child` inside the group `parent`.
+pub fn nested_trait_key(parent: &str, child: &str) -> String {
+    format!("{parent}{TRAIT_PATH_SEP}{child}")
+}
+
+/// A category's path: `["Gear", "Body"]` for `"Gear / Body"`, one segment
+/// for a category that is not nested.
+pub fn trait_path(category: &str) -> Vec<&str> {
+    category.split(TRAIT_PATH_SEP).collect()
+}
+
 /// One value a trait may take.
 ///
 /// `Plain` is every value stated directly ("Black", "Royal Thor") — and every

@@ -1,0 +1,23 @@
+[package]
+name = "reveal-core"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "A deterministic NFT reveal, as a public specification and its verifier: the committed manifests, the changelog, the commit line, the seed from a future block hash, the SHA-256 Fisher–Yates shuffle and the token map"
+
+# Pure on purpose, like `evm-core`: no HTTP, no async, no wasm-bindgen. The
+# release CLI, a reveal worker and a browser verifier run this same code, so a
+# collector checks the reveal with the implementation that performed it.
+[dependencies]
+evm-core = { workspace = true }
+# The shuffle: `reveal/v1` uses `fair-draw/v1`'s permutation.
+fair-draw = { workspace = true }
+# The public record (`record.rs`) is a published JSON document.
+serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+# Where the record's files can be fetched: IPFS or Arweave.
+storage-core = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

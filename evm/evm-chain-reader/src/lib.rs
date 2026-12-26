@@ -14,13 +14,23 @@
 //!   replayable log or only a marketplace signal — see [`erc4906`]'s module docs.
 //! - [`EvmRpcClient::get_logs`] is the general log query all of the above are built
 //!   on, because a reconcile also has to be able to ask its own question.
+//! - [`EvmRpcClient::block_headers`] reads many blocks' height, hash, parent and time
+//!   in one batch — what a follower stamps rows with and checks reorgs against.
+//! - [`alchemy`] is Alchemy's Transfers API: any block range, several contracts at
+//!   once, where `eth_getLogs` is capped at ten blocks.
 //!
 //! # What it does not do
 //!
 //! No writes, no signing, no transactions — this crate reads. No ERC-1155: an
 //! ERC-1155 `Transfer` carries a quantity and its event shape differs, and nothing
-//! here has needed one yet. No dynamic ABI: every call returns one static 32-byte
-//! word, which is why there is no ABI dependency (see [`abi`]).
+//! here has needed one yet.
+//!
+//! # The values are `evm-core`'s
+//!
+//! Addresses, `uint256`, hex, logs, the ABI and the `Transfer` decoder live in
+//! `evm-core`, which has no runtime, so a macroquad client can use them without
+//! this crate's HTTP stack. They are re-exported here unchanged, so a caller of
+//! the reader names them exactly as before.
 //!
 //! # The endpoint is passed in
 //!
@@ -37,24 +47,20 @@
 //! is a scan that silently returns nothing — the same silent-failure shape as
 //! OpenSea's wrong slug.
 
-mod abi;
-mod address;
-mod block;
+pub mod alchemy;
 mod erc4906;
 mod erc721;
-mod hex;
-mod log;
 mod rpc;
-mod uint256;
 
-pub use abi::AbiError;
-pub use address::{Address, AddressError};
-pub use block::BlockTag;
-pub use erc721::{TRANSFER_TOPIC, Transfer, decode_transfer};
+// The modules the reader's own code names by path, from `evm-core`.
+use evm_core::{abi, address, block, hex, log, uint256};
+
 pub use erc4906::{
     BATCH_METADATA_UPDATE_TOPIC, INTERFACE_ID, METADATA_UPDATE_TOPIC, MetadataEvent, MetadataUpdate,
 };
-pub use hex::{HexError, Quantity};
-pub use log::{HexData, Log, LogFilter, LogTopic};
-pub use rpc::{EvmRpcClient, RpcError};
-pub use uint256::{U256, U256Error};
+pub use evm_core::erc721::{TRANSFER_TOPIC, Transfer, decode_transfer};
+pub use evm_core::{
+    AbiError, Address, AddressError, BlockHeader, BlockTag, HexData, HexError, Log, LogFilter,
+    LogTopic, Quantity, Receipt, ReceiptStatus, TxHash, U256, U256Error,
+};
+pub use rpc::{Answers, Batch, EvmRpcClient, HEADERS_PER_BATCH, RpcError, Slot};

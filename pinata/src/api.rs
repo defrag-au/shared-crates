@@ -203,6 +203,60 @@ impl PinataApi {
             .map_err(|e| PinataError::Decode(format!("{e}: {}", response.body)))
     }
 
+    /// The public groups whose name contains `name` (Pinata's `?name=`
+    /// filter), all pages.
+    pub async fn list_groups(&self, name: &str) -> Result<Vec<Group>, PinataError> {
+        let mut groups = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = format!(
+                "{BASE_URL}/groups/public?limit=100&name={}",
+                percent_encode(name)
+            );
+            if let Some(token) = &page_token {
+                url.push_str(&format!("&pageToken={}", percent_encode(token)));
+            }
+            let response: GroupsListResponse =
+                self.request::<(), _>(HttpMethod::GET, &url, None).await?;
+            let count = response.data.groups.len();
+            groups.extend(response.data.groups);
+            match response.data.next_page_token {
+                Some(token) if !token.is_empty() && count > 0 => page_token = Some(token),
+                _ => break,
+            }
+        }
+        Ok(groups)
+    }
+
+    /// The public group named exactly `name`, created if there is none —
+    /// so a run repeated (or resumed) files into the same group.
+    pub async fn ensure_group(&self, name: &str) -> Result<Group, PinataError> {
+        if let Some(group) = self
+            .list_groups(name)
+            .await?
+            .into_iter()
+            .find(|group| group.name == name)
+        {
+            return Ok(group);
+        }
+        let response: GroupResponse = self
+            .request(
+                HttpMethod::POST,
+                &format!("{BASE_URL}/groups/public"),
+                Some(&CreateGroupRequest { name }),
+            )
+            .await?;
+        Ok(response.data)
+    }
+
+    /// Put a public file (by Pinata's file `id`, not its CID) into a group.
+    /// Adding a file already in the group is harmless.
+    pub async fn add_file_to_group(&self, file_id: &str, group_id: &str) -> Result<(), PinataError> {
+        let url = format!("{BASE_URL}/groups/public/{group_id}/ids/{file_id}");
+        let _: Acknowledged = self.request::<(), _>(HttpMethod::PUT, &url, None).await?;
+        Ok(())
+    }
+
     /// The pin-by-CID queue: every request Pinata holds, all pages, newest
     /// state each. Filter by CID on the caller's side; poll it to wait for a
     /// pin (this crate keeps no runtime, so the waiting is the caller's).
@@ -319,6 +373,54 @@ impl Multipart {
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         (format!("multipart/form-data; boundary={boundary}"), body)
     }
+}
+
+/// A group of files (`/v3/groups/public`), as Pinata's app shows them.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupResponse {
+    data: Group,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupsListResponse {
+    data: GroupsData,
+}
+
+#[derive(Debug, Deserialize)]
+struct GroupsData {
+    #[serde(default, deserialize_with = "null_as_empty")]
+    groups: Vec<Group>,
+    #[serde(alias = "nextPageToken")]
+    next_page_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CreateGroupRequest<'a> {
+    name: &'a str,
+}
+
+/// An answer with nothing to read (`{"data":null}`); its fields are ignored.
+#[derive(Deserialize)]
+struct Acknowledged {}
+
+/// `text` safe to put in a query string: unreserved characters kept, every
+/// other byte `%XX`.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 /// A file Pinata holds (`GET /v3/files/public`).
@@ -452,6 +554,31 @@ mod tests {
         form.file("file", "x", b"..--defrag-pinata-form-0000000000000000..");
         let (content_type, _) = form.finish();
         assert!(content_type.ends_with("defrag-pinata-form-0000000000000001"));
+    }
+
+    /// The shapes Pinata documents for the group endpoints
+    /// (docs.pinata.cloud create-group, list-groups, add-file-to-group).
+    #[test]
+    fn group_answers_parse() {
+        let list: GroupsListResponse = serde_json::from_str(
+            r#"{"data":{"groups":[{"id":"g-1","name":"loops","is_public":false,"created_at":"2026-12-06T00:00:00Z"}],"next_page_token":""}}"#,
+        )
+        .unwrap();
+        assert_eq!(list.data.groups[0].id, "g-1");
+        assert_eq!(list.data.groups[0].name, "loops");
+        let empty: GroupsListResponse =
+            serde_json::from_str(r#"{"data":{"groups":null,"next_page_token":null}}"#).unwrap();
+        assert!(empty.data.groups.is_empty());
+        let _: Acknowledged = serde_json::from_str(r#"{"data":null}"#).unwrap();
+    }
+
+    #[test]
+    fn a_group_name_is_encoded_for_the_query() {
+        assert_eq!(
+            percent_encode("PERPs Test Mint · loops"),
+            "PERPs%20Test%20Mint%20%C2%B7%20loops"
+        );
+        assert_eq!(percent_encode("perps-test-mint_1.mp4"), "perps-test-mint_1.mp4");
     }
 
     #[test]

@@ -21,6 +21,11 @@ miniquad-platform = { path = "../miniquad-platform" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
+# The EVM surface's typed values — a transaction request, a hash, a receipt —
+# and the chain parameters a wallet is offered. Both pure, no wasm-bindgen.
+chains = { workspace = true }
+evm-core = { workspace = true }
+
 # Pallas — pure-rust Cardano. Used here for address parsing (hex →
 # bech32 inference of the right hrp via the address header byte) and
 # CBOR walking of the CIP-30 balance Value. Confirmed building cleanly

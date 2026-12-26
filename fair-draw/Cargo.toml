@@ -1,0 +1,18 @@
+[package]
+name = "fair-draw"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+description = "A verifiable random draw from a public 32-byte seed: a SHA-256 counter stream, unbiased integers by rejection sampling, and a Fisher–Yates shuffle. One small algorithm, versioned (`fair-draw/v1`), that anyone can re-implement from its documentation"
+
+# Pure on purpose: SHA-256 and nothing else, so a CLI, a worker, a browser
+# verifier and a macroquad client all run the same draw.
+[dependencies]
+sha2 = { workspace = true }
+
+[dev-dependencies]
+proptest = "1.12"
+
+# `cfg(kani)` gates the proofs: set by `cargo kani`, unknown to plain cargo.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

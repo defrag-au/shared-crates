@@ -17,6 +17,11 @@ env:
   # way `tests/fixtures.rs` documents.
   OCFL_FIXTURES_REV: d323fc207126becec066998b43408d998bf0fb1b
 
+# Every job pins `dtolnay/rust-toolchain` to the Rust the devshell carries (the
+# `fenix` pin in `defrag-nix`), not `@stable`: a new release brings new clippy
+# lints, and `-D warnings` would turn them into a red build nobody can
+# reproduce locally. Bump all of them together with `defrag-nix`. A `uses:`
+# cannot read `env`, so the version is spelled out in each job.
 jobs:
   # An edit under `skills/` that was never published is an edit no consumer can see: an OCFL
   # version is immutable, so the published object is still the old one. `skill-store status` fails
@@ -33,7 +38,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -67,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
@@ -97,7 +102,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -120,7 +125,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
 

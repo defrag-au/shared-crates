@@ -1,0 +1,17 @@
+[package]
+name = "storage-core"
+version = "0.1.0"
+edition.workspace = true
+description = "Where published content lives, and how it is addressed: IPFS CIDs (worked out from the bytes, as `ipfs add` does), Arweave ids, and a location URI over both — no node, no I/O"
+license = "MIT OR Apache-2.0"
+
+# Pure on purpose: no HTTP, no async, no wasm-bindgen. Upload clients
+# (`pinata`, an Arweave uploader) and verifiers in a worker or a browser use
+# the same types.
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

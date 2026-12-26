@@ -1,0 +1,7 @@
+version = 2
+
+[[dependencies]]
+name = "creator-token-standards"
+version = "5.0.0"
+git = "https://github.com/limitbreakinc/creator-token-standards.git"
+rev = "980a63b33591d568b6e04b45f37deba05a55f787"

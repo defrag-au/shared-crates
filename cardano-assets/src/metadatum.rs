@@ -563,15 +563,38 @@ fn flat_all(pairs: &KeyValuePairs<Metadatum, Metadatum>) -> Traits {
     traits
 }
 
+/// `insert_group`, over a `Metadatum`: a slot's map entry by entry, a map
+/// that is not a `{trait, alteration}` value followed as a group to
+/// [`crate::TRAIT_PATH_MAX_DEPTH`].
+fn insert_group(
+    traits: &mut Traits,
+    parent: Option<&str>,
+    map: &KeyValuePairs<Metadatum, Metadatum>,
+    depth: usize,
+) {
+    for (k, v) in map.iter() {
+        let key = match parent {
+            Some(parent) => crate::nested_trait_key(parent, &metadatum_key(k)),
+            None => metadatum_key(k),
+        };
+        match v {
+            Metadatum::Map(group)
+                if trait_pair(group).is_none() && depth < crate::TRAIT_PATH_MAX_DEPTH =>
+            {
+                insert_group(traits, Some(&key), group, depth + 1);
+            }
+            _ => insert_if_present(traits, key, v),
+        }
+    }
+}
+
 /// `extract_slot`, over a `Metadatum`.
 fn extract_slot(value: &Metadatum) -> Traits {
     let mut traits = Traits::new();
     match classify_slot(value) {
         Some(SlotShape::Map) => {
             if let Metadatum::Map(map) = value {
-                for (k, v) in map.iter() {
-                    insert_if_present(&mut traits, metadatum_key(k), v);
-                }
+                insert_group(&mut traits, None, map, 0);
             }
         }
         Some(SlotShape::Codified) => {
@@ -595,9 +618,7 @@ fn extract_slot(value: &Metadatum) -> Traits {
             if let Metadatum::Array(items) = value {
                 for item in items.iter() {
                     let Metadatum::Map(kv) = item else { continue };
-                    for (k, v) in kv.iter() {
-                        insert_if_present(&mut traits, metadatum_key(k), v);
-                    }
+                    insert_group(&mut traits, None, kv, 0);
                 }
             }
         }
@@ -686,6 +707,75 @@ mod tests {
             traits.get("Fur Color"),
             Some(&vec![TraitValue::Plain("Latte".to_string())])
         );
+
+        // Parity: the document path reads the same bytes the same way.
+        assert_eq!(platform_traits(&doc), traits);
+    }
+
+    /// A group inside the slot — an upgraded Pred's `Gear` — is read as
+    /// nested categories, beside the top-level ones it would otherwise
+    /// collide with. An empty group adds nothing, a `{trait, alteration}`
+    /// map is still one value, an envelope field inside a group is still not
+    /// a trait, and a group past the depth limit is not read.
+    #[test]
+    fn the_walk_reads_groups_in_a_slot_as_nested_categories() {
+        let doc = map(vec![
+            ("name", text("Pred #01007")),
+            ("image", text("ipfs://x")),
+            (
+                "attributes",
+                map(vec![
+                    ("Body", text("Doctor's Body")),
+                    (
+                        "Gear",
+                        map(vec![
+                            ("Body", text("Elemental Armor")),
+                            ("Background", text("Fuego")),
+                            ("url", text("https://not.a.trait")),
+                            (
+                                "Weapon",
+                                map(vec![
+                                    ("trait", text("Blaster")),
+                                    ("alteration", text("Gold")),
+                                ]),
+                            ),
+                            (
+                                "Deep",
+                                map(vec![(
+                                    "Deeper",
+                                    map(vec![("Deepest", map(vec![("Floor", text("too deep"))]))]),
+                                )]),
+                            ),
+                        ]),
+                    ),
+                    ("Cosmetic", map(vec![])),
+                    ("Rank", int(2)),
+                ]),
+            ),
+        ]);
+        let traits = metadatum_traits(&doc).expect("map");
+        let plain = |s: &str| Some(vec![TraitValue::Plain(s.to_string())]);
+        assert_eq!(traits.get("Body"), plain("Doctor's Body").as_ref());
+        assert_eq!(traits.get("Gear / Body"), plain("Elemental Armor").as_ref());
+        assert_eq!(traits.get("Gear / Background"), plain("Fuego").as_ref());
+        assert_eq!(
+            traits.get("Gear / Weapon"),
+            Some(&vec![TraitValue::Altered {
+                value: "Blaster".to_string(),
+                alteration: "Gold".to_string(),
+            }])
+        );
+        assert_eq!(traits.get("Rank"), plain("2").as_ref());
+        assert!(traits.get("Gear / url").is_none(), "an envelope field");
+        assert!(
+            !traits.inner().keys().any(|k| k.starts_with("Cosmetic")),
+            "an empty group"
+        );
+        assert!(
+            !traits.inner().keys().any(|k| k.contains("Floor")),
+            "past the depth limit"
+        );
+        assert_eq!(crate::trait_path("Gear / Body"), ["Gear", "Body"]);
 
         // Parity: the document path reads the same bytes the same way.
         assert_eq!(platform_traits(&doc), traits);

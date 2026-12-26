@@ -133,7 +133,7 @@ impl WindowCoverage {
     /// `None` when nothing was observed.
     pub fn uptime(&self) -> Option<f32> {
         let obs = self.observed_secs();
-        (obs > 0).then(|| self.producing_secs as f32 / obs as f32)
+        (obs > 0).then_some(self.producing_secs as f32 / obs as f32)
     }
 
     /// Share of the window nobody observed — the honesty gauge for the number

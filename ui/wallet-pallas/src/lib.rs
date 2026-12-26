@@ -33,6 +33,7 @@
 mod address;
 mod cip8;
 mod error;
+pub mod proof_tx;
 mod transaction;
 pub mod utxo;
 mod value;

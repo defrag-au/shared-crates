@@ -42,15 +42,21 @@
 //!
 //! ## Wiring it into a consumer
 //!
-//! Add this crate + [`miniquad_platform`] as deps. Stamp the JS plugin
-//! files onto disk via `build.rs`:
+//! Add this crate + [`miniquad_platform`] as deps. A client bundled by
+//! macroquad-kit's `mq-bundle` needs nothing else from this crate: the bundler
+//! stages `wallet.js`, `evm.js` and `midnight.js` from the wallet-miniquad the
+//! client links, each when the wasm imports its `wallet_*`, `evm_*` or
+//! `midnight_*` functions. Do not stamp them from `build.rs` as well — an
+//! identical copy is dropped with a warning, a stale one fails the bundle.
+//!
+//! A page built some other way stamps them itself:
 //!
 //! ```ignore
 //! fs::write("web/wallet.js", wallet_miniquad::PLUGIN_JS)?;
 //! fs::write("web/platform.js", miniquad_platform::PLUGIN_JS)?;
 //! ```
 //!
-//! Load both in your HTML shell *after* `gl.js` and *before* the
+//! and loads them in its HTML shell *after* `gl.js` and *before* the
 //! `load("…wasm")` call:
 //!
 //! ```html
@@ -107,18 +113,20 @@ pub fn stake_address_bech32(hex: &str) -> Option<String> {
     }
 }
 
-/// JavaScript source for the wallet plugin. Consumers materialise this
-/// into their HTML shell directory (typically via `build.rs`).
+/// JavaScript source for the wallet plugin, for a page not bundled by
+/// `mq-bundle` (which stages `js/wallet.js` itself; see the crate docs).
 pub const PLUGIN_JS: &str = include_str!("../js/wallet.js");
 
-/// JavaScript source for the EVM plugin ([`evm`]), stamped beside
-/// [`PLUGIN_JS`] as `evm.js` by a consumer that connects EVM wallets. A
-/// consumer that never calls [`evm`] imports none of it, and needs none.
+/// JavaScript source for the EVM plugin ([`evm`]), `evm.js` beside
+/// [`PLUGIN_JS`] on a page that connects EVM wallets — staged by `mq-bundle`
+/// itself. A consumer that never calls [`evm`] imports none of it, and needs
+/// none.
 pub const EVM_PLUGIN_JS: &str = include_str!("../js/evm.js");
 
-/// JavaScript source for the Midnight plugin ([`midnight`]), stamped beside
-/// [`PLUGIN_JS`] as `midnight.js` by a consumer that connects Midnight wallets.
-/// A consumer that never calls [`midnight`] imports none of it, and needs none.
+/// JavaScript source for the Midnight plugin ([`midnight`]), `midnight.js`
+/// beside [`PLUGIN_JS`] on a page that connects Midnight wallets — staged by
+/// `mq-bundle` itself. A consumer that never calls [`midnight`] imports none of
+/// it, and needs none.
 pub const MIDNIGHT_PLUGIN_JS: &str = include_str!("../js/midnight.js");
 
 /// Convert a CIP-30 hex address into its bech32 form. Falls back to
@@ -157,8 +165,9 @@ pub const AVAILABLE: bool = cfg!(target_arch = "wasm32");
 /// `cancel`, and the typed failure `kind` on poll errors; bumped 3 → 4 with
 /// `icon` and its pixels; bumped 4 → 5 with `refresh`. A consumer carrying
 /// a stale `wallet.js` then fails the handshake loudly rather than
-/// link-erroring on the missing imports. Re-stamp [`PLUGIN_JS`] (build.rs) to
-/// clear it.
+/// link-erroring on the missing imports. Re-bundle (`mq-bundle` stages the
+/// linked crate's script), or re-stamp [`PLUGIN_JS`] on a page built without
+/// it, to clear it.
 ///
 /// Only emitted on wasm32 — on native the symbol is meaningless.
 #[cfg(target_arch = "wasm32")]

@@ -15,7 +15,11 @@
 //! and to drop an expired token before presenting it; the server verifies on
 //! every use.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
+
+use crate::GuildRead;
 
 /// Local storage key of the session token.
 pub const SESSION_KEY: &str = "discord_session_jwt";
@@ -54,6 +58,11 @@ pub struct Claims {
     /// Expiry, unix seconds.
     #[serde(default)]
     pub exp: Option<u64>,
+    /// How reading the user's roles went at sign-in, by community label
+    /// (matching [`AccessProvider::label`](crate::AccessProvider::label)).
+    /// Empty in a session minted before it was recorded.
+    #[serde(default)]
+    pub guild_reads: BTreeMap<String, GuildRead>,
 }
 
 impl Claims {
@@ -213,7 +222,6 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
 
     #[derive(Default)]
     struct Fake {

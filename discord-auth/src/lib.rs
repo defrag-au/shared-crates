@@ -125,6 +125,13 @@ pub struct ServerConfig {
     pub grants: Vec<RoleGrant>,
 }
 
+impl ServerConfig {
+    /// The name it is shown by: its label, else its guild id.
+    pub fn display_label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.guild_id)
+    }
+}
+
 /// A community a user could join to gain a feature — shown on the
 /// requirements screen. Derived from the config; safe to expose publicly
 /// (only display names, no role ids, just where to go).
@@ -149,6 +156,62 @@ pub struct AuthRequirements {
     pub feature: String,
     /// Communities that grant it.
     pub providers: Vec<AccessProvider>,
+}
+
+/// How reading a user's roles in one configured guild went at sign-in: what a
+/// "no access" screen needs to say *why*. A guild that could not be read and
+/// one the user is not in both grant nothing, but only one is theirs to fix.
+///
+/// Carried in the session as text (`member`, `not-member`, `failed:429`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+pub enum GuildRead {
+    /// Their roles were read: without access, they lack a role that grants it.
+    Member,
+    /// They are not in the guild.
+    NotMember,
+    /// Discord did not give their roles: its HTTP status, or 0 for no answer.
+    Failed(u16),
+}
+
+impl GuildRead {
+    /// What a member read came to. `status` is `Err` with the HTTP status when
+    /// it failed; `listed` is whether the user's own guild list names the guild,
+    /// `None` when that list could not be read.
+    pub fn of(status: Result<(), u16>, listed: Option<bool>) -> Self {
+        match (status, listed) {
+            (Ok(()), _) => Self::Member,
+            (Err(_), Some(false)) | (Err(404), None) => Self::NotMember,
+            (Err(status), _) => Self::Failed(status),
+        }
+    }
+}
+
+impl std::fmt::Display for GuildRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Member => f.write_str("member"),
+            Self::NotMember => f.write_str("not-member"),
+            Self::Failed(status) => write!(f, "failed:{status}"),
+        }
+    }
+}
+
+/// Never fails: a word from a newer worker must not cost the reader their
+/// whole session, so it reads as a guild that could not be read.
+impl From<String> for GuildRead {
+    fn from(s: String) -> Self {
+        match s.as_str() {
+            "member" => Self::Member,
+            "not-member" => Self::NotMember,
+            other => Self::Failed(
+                other
+                    .strip_prefix("failed:")
+                    .and_then(|status| status.parse().ok())
+                    .unwrap_or(0),
+            ),
+        }
+    }
 }
 
 /// How a grant's `roles` are matched against the user's roles.
@@ -260,7 +323,7 @@ impl GuildRoleConfig {
                     }
                 }
                 AccessProvider {
-                    label: s.label.clone().unwrap_or_else(|| s.guild_id.clone()),
+                    label: s.display_label().to_string(),
                     invite_url: s.invite_url.clone(),
                     requirements,
                 }
@@ -475,6 +538,27 @@ features = ["admin.access"]
         roles.insert("g3".to_string(), vec!["insider".to_string()]);
         let granted = c.resolve("someone", &roles);
         assert!(granted.iter().any(|f| f == "tools.visual-search"));
+    }
+
+    #[test]
+    fn a_guild_that_could_not_be_read_is_not_one_the_user_is_missing_from() {
+        assert_eq!(GuildRead::of(Ok(()), Some(true)), GuildRead::Member);
+        assert_eq!(GuildRead::of(Err(404), Some(false)), GuildRead::NotMember);
+        assert_eq!(GuildRead::of(Err(404), None), GuildRead::NotMember);
+        // In their list, or no list to say: the read is what failed.
+        assert_eq!(GuildRead::of(Err(429), Some(true)), GuildRead::Failed(429));
+        assert_eq!(GuildRead::of(Err(429), None), GuildRead::Failed(429));
+        // Not in their list: whatever the read said, they are not in it.
+        assert_eq!(GuildRead::of(Err(429), Some(false)), GuildRead::NotMember);
+
+        for read in [
+            GuildRead::Member,
+            GuildRead::NotMember,
+            GuildRead::Failed(429),
+        ] {
+            assert_eq!(GuildRead::from(read.to_string()), read);
+        }
+        assert_eq!(GuildRead::from("new".to_string()), GuildRead::Failed(0));
     }
 
     #[test]
