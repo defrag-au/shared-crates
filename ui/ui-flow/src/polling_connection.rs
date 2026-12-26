@@ -75,6 +75,12 @@ pub enum FlowEvent<State, Delta, Event> {
     Pong { client_ts: u64, server_ts: u64 },
 }
 
+/// How long one connect attempt may stay in [`ConnectionStatus::Connecting`]
+/// before it is treated as failed and retried. A socket that never opens reports
+/// neither `Open` nor `Close`, so without a deadline the connection would wait
+/// forever after one attempt landed in a gap.
+const CONNECT_TIMEOUT_MS: f64 = 10_000.0;
+
 /// Polling-based Flow connection
 ///
 /// Unlike the callback-based `FlowConnection`, this connection must be polled
@@ -98,12 +104,6 @@ pub enum FlowEvent<State, Delta, Event> {
 ///     // ... rest of game loop
 /// }
 /// ```
-/// How long one connect attempt may stay in [`ConnectionStatus::Connecting`]
-/// before it is treated as failed and retried. A socket that never opens reports
-/// neither `Open` nor `Close`, so without a deadline the connection would wait
-/// forever after one attempt landed in a gap.
-const CONNECT_TIMEOUT_MS: f64 = 10_000.0;
-
 pub struct PollingFlowConnection<State, Delta, Event, Action> {
     transport: DefaultTransport,
     url: String,
