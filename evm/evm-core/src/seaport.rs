@@ -160,7 +160,7 @@ pub fn decode_order_fulfilled(log: &Log) -> Result<OrderFulfilled, AbiError> {
 /// The array of items at byte `offset`: a length word, then each item's words inline (both
 /// item types are static tuples).
 fn items(data: &[u8], offset: usize, words: usize) -> Result<Vec<Item>, AbiError> {
-    if offset % WORD != 0 {
+    if !offset.is_multiple_of(WORD) {
         return Err(AbiError::OutOfRange);
     }
     let start = offset / WORD;
